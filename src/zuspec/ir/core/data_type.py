@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     from .protocol_hub import (ProtocolRef, ProtocolConverter, BundleProtocol, ApiEndpoint,
                                ApiConnection, CfgPublisher, CfgConsumer, CfgConnection,
                                CfgListener)
-    from .proc_block import ProcBlock
+    from .proc_block import ProcBlock, ApiImpl
     from .stmt import Stmt, Arguments
     from .activity import ActivitySequenceBlock
 
@@ -225,6 +225,10 @@ class DataTypeComponent(DataTypeClass):
     # by its path (``ExprHierarchical``), a crossing's resolving against
     # ``sync_xings``; other field references use the lowered field indices.
     task_blocks:      List['ProcBlock'] = dc.field(default_factory=list)
+    # The component's implementations of the API methods it implements that
+    # touch signals or call through ports (``proc_block.ApiImpl``): task
+    # code when reached from task code through a port.
+    api_impls:        List['ApiImpl'] = dc.field(default_factory=list)
 
 
 @dc.dataclass(kw_only=True)

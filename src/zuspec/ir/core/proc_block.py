@@ -40,13 +40,14 @@ its path from the component (``ExprHierarchical``; SV's
 ``i = p.get_if(); i.m(...)`` is ``p.m(...)``). A front end that cannot map
 a task's code leaves ``body`` empty.
 ``reads`` and ``writes`` are the paths of the signals it touches (a front
-end fills ``reads`` for task blocks; it is optional for the others). Each
-such signal is a **crossing port** (spec ``semantics/processes.md``,
-"Crossings", C1–C8): task code reads it at an edge as it was before the
-edge and writes it with register timing just after, and a step block of
-the same component that also writes it gives its default (C5). Nothing
-declares a crossing port: a pass derives one :class:`XingPort` per signal
-from a component's blocks (``zuspec.synth.passes.domains.xing``).
+end fills ``reads`` for task blocks; it is optional for the others). Task
+code touches no signal (spec ``semantics/processes.md``, "Task code"): a
+task block's ``reads``/``writes`` are what a pass reports as
+``FW-E-TASK-SIGNAL`` (``zuspec.synth.passes.task_signal``). Its
+``port_calls`` are the API methods it calls through the component's
+ports (:class:`PortCall`); the pass follows them to the implementing
+component's :class:`ApiImpl`, which runs on the caller's thread and so is
+task code too, a function as well as a task.
 """
 from __future__ import annotations
 import dataclasses as dc
@@ -64,7 +65,7 @@ class ProcKind(enum.Enum):
     """The kind of a process block."""
     STEP = enum.auto()   # clocked: always_ff, writes registers
     COMB = enum.auto()   # combinational: always_comb, writes wires
-    TASK = enum.auto()   # task code (run()): simulation-only, crossing ports
+    TASK = enum.auto()   # task code (run()): simulation-only, never lowered
 
 
 @dc.dataclass(kw_only=True)
@@ -91,6 +92,32 @@ class ProcBlock(Base):
     # A task block's formal arguments (``stmt.Arg``: name, ``datatype``,
     # ``direction``), in order; empty for ``run()`` and the other kinds.
     args: List["Arg"] = dc.field(default_factory=list)
+    # The API methods the block calls through ports (task code: run(), an
+    # API task), with those of the component functions and tasks it calls.
+    port_calls: List["PortCall"] = dc.field(default_factory=list)
+
+
+@dc.dataclass(kw_only=True)
+class PortCall(Base):
+    """A call of API method ``method`` through endpoint ``path`` (a port
+    or socket, from the component: ``[p]``); ``i = p.get_if(); i.m()`` is
+    ``PortCall(path=[p], method="m")``."""
+    path: List[PathElem] = dc.field(default_factory=list)
+    method: str = dc.field(default="")
+
+
+@dc.dataclass(kw_only=True)
+class ApiImpl(Base):
+    """A component's implementation of an API method it implements (a task
+    or a function; ``DataTypeComponent.api_impls``): the signals it and the
+    component code it calls read and write, and the API methods they call
+    through ports. Calls through a port that resolves to the component run
+    it on the caller's thread (see the module)."""
+    name: str = dc.field()
+    task: bool = dc.field(default=False)
+    reads: List[List[PathElem]] = dc.field(default_factory=list)
+    writes: List[List[PathElem]] = dc.field(default_factory=list)
+    port_calls: List[PortCall] = dc.field(default_factory=list)
 
 
 @dc.dataclass(kw_only=True)
@@ -129,18 +156,3 @@ class ExprInReset(Expr):
     reset: DomainRef = dc.field()
     net: str = dc.field(default="")
     active_low: bool = dc.field(default=False)
-
-
-@dc.dataclass(kw_only=True)
-class XingPort(Base):
-    """A crossing port, derived by a pass (see the module): a signal of a
-    component that its task code reads or writes. ``path`` is from the
-    component; ``default`` names the component's step block that also
-    writes it ("" for none: the port holds); ``clock``/``reset`` are the
-    domains of the signal's interface, ``None`` where unresolved."""
-    path: List[PathElem] = dc.field(default_factory=list)
-    read: bool = dc.field(default=False)
-    written: bool = dc.field(default=False)
-    default: str = dc.field(default="")
-    clock: Optional[DomainRef] = dc.field(default=None)
-    reset: Optional[DomainRef] = dc.field(default=None)

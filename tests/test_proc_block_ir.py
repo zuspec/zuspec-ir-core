@@ -74,18 +74,22 @@ def test_round_trips():
     assert isinstance(tick.writes[0][0], ir.ExprHierarchicalElem)
 
 
-def test_task_block_and_xing_port_round_trip():
-    """A task block (run()) with reads and writes, and a derived crossing
-    port with its default step block (fw-hdl-spec processes.md, C5)."""
+def test_task_block_and_api_impl_round_trip():
+    """A task block (run()) with reads, writes and port calls, and a
+    component's API implementation (fw-hdl-spec processes.md, "Task
+    code"): what FW-E-TASK-SIGNAL is checked over."""
     clk = ir.DomainRef(kind="clock", target=["out"])
     run = ir.ProcBlock(name="run", kind=ir.ProcKind.TASK, func="run",
                        reads=[["out", "ready"]],
-                       writes=[["out", "valid"], ["out", "data"]])
+                       writes=[["out", "valid"], ["out", "data"]],
+                       port_calls=[ir.PortCall(path=["p"], method="put")])
     dflt = ir.ProcBlock(name="dflt", kind=ir.ProcKind.STEP, func="dflt",
                         clock=clk, reads=[["out", "ready"]],
                         writes=[["out", "valid"]])
+    impl = ir.ApiImpl(name="get", reads=[["in"]],
+                      port_calls=[ir.PortCall(path=["q"], method="put")])
     comp = ir.DataTypeComponent(name="drv", super=None, fields=[],
-                                proc_blocks=[run, dflt])
+                                proc_blocks=[run, dflt], api_impls=[impl])
     ctxt = ir.Context(type_m={"drv": comp})
     text = IRSerializer().serialize(ctxt, None)
     d = IRDeserializer()
@@ -95,13 +99,9 @@ def test_task_block_and_xing_port_round_trip():
     run_b = back.type_m["drv"].proc_blocks[0]
     assert run_b.kind == ir.ProcKind.TASK and run_b.clock is None
     assert run_b.reads == [["out", "ready"]]
-
-    p = ir.XingPort(path=["out", "valid"], read=False, written=True,
-                    default="dflt", clock=clk)
-    assert p.reset is None
-    text = IRSerializer().serialize(p, None)
-    back_p, _ = d.deserialize(text)
-    assert back_p == p
+    assert run_b.port_calls == [ir.PortCall(path=["p"], method="put")]
+    impl_b = back.type_m["drv"].api_impls[0]
+    assert impl_b.name == "get" and not impl_b.task and impl_b.reads == [["in"]]
 
 
 def test_task_code_and_xing_record_round_trip():

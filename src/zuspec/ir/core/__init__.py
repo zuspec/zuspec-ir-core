@@ -86,7 +86,7 @@ from .protocol_hub import (
     BundleProtocol, ApiEndpoint, ApiConnection, CfgPublisher, CfgConsumer, CfgConnection,
     CfgListener,
 )
-from .proc_block import ProcKind, ProcBlock, ExprInReset, XingPort, SyncXingUse, SyncXingRecord
+from .proc_block import ProcKind, ProcBlock, ExprInReset, PortCall, ApiImpl, SyncXingUse, SyncXingRecord
 from .package import Package, PackageImport, PackageConst, PackageType
 from .expr import (
     Expr, BinOp, UnaryOp, BoolOp, CmpOp, AugOp,
@@ -202,7 +202,7 @@ __all__ = [
     "ProtoDir","ProtocolRef","ProtocolApi","DataTypeProtocolHub","ProtocolConverter",
     "BundleProtocol","ApiEndpoint","ApiConnection","CfgPublisher","CfgConsumer","CfgConnection",
     "CfgListener",
-    "ProcKind","ProcBlock","ExprInReset","XingPort","SyncXingUse","SyncXingRecord",
+    "ProcKind","ProcBlock","ExprInReset","PortCall","ApiImpl","SyncXingUse","SyncXingRecord",
     "Package","PackageImport","PackageConst","PackageType",
     "DataTypeExpr","DataTypeEnum","DataTypeString","DataTypeChandle","DataTypeFloat","DataTypeEntityRef",
     "DataTypeList","DataTypeArray","DataTypeMap","DataTypeSet",
