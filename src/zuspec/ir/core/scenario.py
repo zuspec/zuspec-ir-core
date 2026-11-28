@@ -365,12 +365,17 @@ class ScImport(ScStmt):
         args:      Layer-0 argument expressions.
         ret_var:   Local/field receiving the return value (solve imports), else
                    ``None``.
+        kind:      The exec kind whose body this call was split out of
+                   (``"body"``), else ``None``. Its arguments are read in that
+                   exec's scope: a local the body declared before the call is
+                   still in scope at it (20.1).
     """
     fn: str = dc.field()
     fn_id: int = dc.field()
     blocking: bool = dc.field(default=True)
     args: List['Expr'] = dc.field(default_factory=list)
     ret_var: Optional[str] = dc.field(default=None)
+    kind: Optional[str] = dc.field(default=None)
 
     def accept(self, v: 'Visitor') -> None:
         v.visitScImport(self)
@@ -393,6 +398,11 @@ class ScImportDecl(Base):
         struct_at: the positions (as for ``string_at``) whose declared
                    type is a plain-data struct, mapped to that type; a
                    backend passes such a value one field (leaf) at a time.
+        qname:     the qualified name the front end resolved
+                   (``dma_pkg::wait_done``), or ``None``; its scope is the
+                   API the import belongs to (bc's API section).
+        is_target: declared ``import target``.
+        is_solve:  declared ``import solve``.
     """
     name: str = dc.field()
     fn_id: int = dc.field()
@@ -401,6 +411,14 @@ class ScImportDecl(Base):
     ret_type: Optional[tuple] = dc.field(default=None)
     string_at: List = dc.field(default_factory=list)
     struct_at: Dict = dc.field(default_factory=dict)
+    qname: Optional[str] = dc.field(default=None)
+    is_target: bool = dc.field(default=False)
+    is_solve: bool = dc.field(default=False)
+    #: ``(name, DataType)`` per parameter as declared, and the declared
+    #: result type (None: void): what a host's typed API is generated from
+    #: (pssvm-in-practice 3.0.1). Not part of the ABI: ``arg_types`` is.
+    params: List = dc.field(default_factory=list, compare=False)
+    returns: Optional[Any] = dc.field(default=None, compare=False)
 
     def accept(self, v: 'Visitor') -> None:
         v.visitScImportDecl(self)
