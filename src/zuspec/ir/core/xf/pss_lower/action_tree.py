@@ -973,7 +973,12 @@ class TreeBuilder:
             return [0]
         ctx = (_owner(self.tree.nodes[parent].type_qname) if parent is not None
                else self.root_comp)
-        cands = self.comps.candidates(ctx, _owner(qname))
+        cands = self.comps.candidates(ctx, _owner(qname), action=qname)
+        if not cands and self.comps.candidates(ctx, _owner(qname)):
+            raise UnsupportedConstructError(
+                "action %r runs in no instance of %r in the subtree of %r: "
+                "every one overrides it (override action, 9.2.2)"
+                % (qname, _owner(qname), ctx), loc=loc)
         if not cands:
             raise UnsupportedConstructError(
                 "action %r runs in component %r, which is not instantiated in "
