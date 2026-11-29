@@ -59,6 +59,7 @@ from . import defaults as D
 from .constraints import (constraint_sites, default_path, expr_to_constraints, list_elem_domain,
                           mentions_prev, resolve_refs, slot_resolver, stmt_to_constraints,
                           type_constraints)
+from .layout import resolve as _rtype
 from .layout import (action_fields, domain_expr, is_ref, leaf_domain, object_layout, resolve,
                      struct_functions, subst_names, object_leaves)
 from .flow_checks import FlowChecks
@@ -177,6 +178,9 @@ class TypeLayout:
     #: (id(block), part) -> local scope index, for the scenario pass to mark
     #: the statements that open each block (``ScSeq.scope``, ...)
     scope_of: Dict[Tuple[int, Any], int] = dc.field(default_factory=dict)
+    #: SELECT_BRANCH local scope -> its select's first branch scope (bug 26:
+    #: which branches are alternatives of one select)
+    select_of: Dict[int, int] = dc.field(default_factory=dict)
 
     def _site(self, stmt, iters=()) -> Optional[_Site]:
         found = [s for s in self.sites if s.stmt is stmt and s.iters == tuple(iters)]
@@ -664,8 +668,11 @@ class _Walker:
                       self._scope(kinds[type(s)], scope, s, iters), iters, consts)
             return
         if isinstance(s, ActivitySelect):
+            first = None
             for br in s.branches:
                 sub = self._scope(ScopeKind.SELECT_BRANCH, scope, br, iters)
+                first = sub if first is None else first
+                self.lay.select_of[sub] = first
                 if br.infeasible is None:       # a branch that can never run has no nodes
                     self.walk(br.body, prefix, chain, sub, iters, consts)
             return
@@ -787,8 +794,13 @@ class TreeBuilder:
             slot = {tuple(lf.path): n.base + i for i, lf in enumerate(self._lay[n.id].own)}
             for fn in getattr(dt, "functions", None) or ():
                 md = getattr(fn, "metadata", None) or {}
+                if md.get("_flow_carry"):
+                    n.flow_carry.extend(tuple(x) for x in md["_flow_carry"])
                 if md.get("_claim_space") is None:
                     continue
+                # bug 29: a buffer output that carries this claim
+                n.addr_carry.extend((len(n.addr_claims), r)
+                                    for r in md.get("_claim_carry") or ())
                 p = tuple(md["_claim_alloc"].split("."))
                 a, s = slot.get(p + ("addr",)), slot.get(p + ("size",))
                 if a is None and s is not None:
@@ -810,6 +822,13 @@ class TreeBuilder:
                                           slot.get(p + ("permanent",))))
                     # only a cone's solve consults the ledger
                     self._needs_cone.add(n.id)
+        for n in tree.nodes:
+            # bug 29: the consumers bound to an output that carries an
+            # allocation (an own claim, or an input's carried on)
+            outs = {r for _, r in n.addr_carry} | {o for _, o in n.flow_carry}
+            n.carry_binds = [(oref, inode, iref) for onode, oref, inode, iref, kind
+                             in getattr(tree, "flow_binds", ())
+                             if onode == n.id and kind == "buffer" and oref in outs]
         if len(claims) < 2:
             return
         site_of: Dict[int, int] = {}
@@ -973,7 +992,12 @@ class TreeBuilder:
             return [0]
         ctx = (_owner(self.tree.nodes[parent].type_qname) if parent is not None
                else self.root_comp)
-        cands = self.comps.candidates(ctx, _owner(qname))
+        cands = self.comps.candidates(ctx, _owner(qname), action=qname)
+        if not cands and self.comps.candidates(ctx, _owner(qname)):
+            raise UnsupportedConstructError(
+                "action %r runs in no instance of %r in the subtree of %r: "
+                "every one overrides it (override action, 9.2.2)"
+                % (qname, _owner(qname), ctx), loc=loc)
         if not cands:
             raise UnsupportedConstructError(
                 "action %r runs in component %r, which is not instantiated in "
@@ -996,9 +1020,11 @@ class TreeBuilder:
         sbase = len(tree.scopes)
         self._scope_base[nid] = sbase
         for i, (kind, lparent) in enumerate(lay.scopes):
+            sel = lay.select_of.get(i)
             tree.scopes.append(ScActivityScope(
                 id=sbase + i, kind=kind, node=nid,
-                parent=(sbase + lparent) if lparent is not None else activity_parent))
+                parent=(sbase + lparent) if lparent is not None else activity_parent,
+                select=(sbase + sel) if sel is not None else None))
         # A site's scope, for the ACTIVITY scope of the child it first reaches.
         first_site: Dict[str, int] = {}
         first_loc: Dict[str, Any] = {}
@@ -1507,7 +1533,10 @@ class TreeBuilder:
                                              index=into[leaf.name[len(c.field) + 1:]])))
                       for i, leaf in enumerate(play.own)
                       if leaf.path[0] == c.field
-                      and leaf.name[len(c.field) + 1:] in into]
+                      and leaf.name[len(c.field) + 1:] in into
+                      # bug 29: a non-rand leaf (a handle) is the producer's
+                      # exec's to set, after the solve; the pick copies it
+                      and (leaf.rand or stream or state or prev_of is not None)]
                 # M9b1c: a consumer whose instance is a choice runs in *k*
                 # when this producer (laid out relative to *k*) feeds it
                 cslot, coff = self._comp_of(node.id)
@@ -2046,9 +2075,18 @@ class TreeBuilder:
             sbase = self._scope_base[node.id]
             resolve = self._resolver(node.id, dict(lay.fields))
             depth = self._depth(node.id)
+            # bug 29: a buffer input's object was solved by its producer,
+            # its type's defaults with it (a producer's hard constraint may
+            # have overridden one): they are not applied again here
+            buf_in = {f.name for f in action_fields(lay.dt, self.layouts.types)
+                      if is_ref(f) and f.kind == FieldKind.Input
+                      and getattr(getattr(_rtype(f.datatype, self.layouts.types),
+                                          "flow_kind", None), "name", None) == "BUFFER"}
             for prefix, fn in constraint_sites(type_constraints(lay.dt, self.layouts.types), lay.dt,
                                                self.layouts.types):
                 for st in getattr(fn, "body", []) or []:
+                    if D.is_default(st) and prefix and prefix[0] in buf_in:
+                        continue
                     if D.is_default(st):
                         # Higher in the tree, then shallower in the node's
                         # own structs, then later, wins (13.1.11 d).

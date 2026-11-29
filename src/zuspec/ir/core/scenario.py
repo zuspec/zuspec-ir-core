@@ -579,11 +579,15 @@ class ScActivityScope(Base):
         parent: The enclosing scope; for a node's ACTIVITY scope, the scope
                 holding the node's first traversal (None for the root's).
         node:   The node whose activity holds it.
+        select: For a SELECT_BRANCH, its select's first branch scope: the
+                branches with one ``select`` are one select's alternatives
+                (None otherwise).
     """
     id: int = dc.field()
     kind: ScopeKind = dc.field()
     parent: Optional[int] = dc.field(default=None)
     node: int = dc.field()
+    select: Optional[int] = dc.field(default=None)
 
     def accept(self, v: 'Visitor') -> None:
         v.visitScActivityScope(self)
@@ -641,6 +645,18 @@ class ScActionNode(Base):
     #: in addr_claims, alignment slot or None, ((trait field, slot), ...),
     #: ``$addr`` slot or None)``: the run writes the placed address there (F7.4b)
     addr_contig: List[Tuple[int, Optional[int], Tuple[Tuple[str, int], ...], Optional[int]]] = dc.field(default_factory=list)
+    #: Bug 29: its address claims a buffer output object carries, as
+    #: ``(index in addr_claims, output ref)``: the claim is in that output,
+    #: or a handle from it is stored there (LRM 24.8.5, Table 29). The run
+    #: keeps it live until the object's last consumer ends
+    addr_carry: List[Tuple[int, str]] = dc.field(default_factory=list)
+    #: Bug 29: ``(input ref, output ref)``: a handle from that buffer input
+    #: is stored into that buffer output, so the output carries the input
+    #: object's allocations on
+    flow_carry: List[Tuple[str, str]] = dc.field(default_factory=list)
+    #: Bug 29: the ``bind``s of its buffer outputs that carry allocations,
+    #: ``(output ref, input node, input ref)``: that consumer holds them
+    carry_binds: List[Tuple[str, int, str]] = dc.field(default_factory=list)
     #: B5: the state objects it outputs, copied into their pools' current
     #: objects when it completes
     state_writes: List['ScStateWrite'] = dc.field(default_factory=list)

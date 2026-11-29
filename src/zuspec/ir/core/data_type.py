@@ -121,6 +121,10 @@ class DataTypeClass(DataTypeStruct):
     #: order. In a template's body they are written over the template's
     #: parameters.
     typedefs: List['TypeDef'] = dc.field(default_factory=list)
+    #: An ``override action`` (LRM 9.2.2): virtual with respect to its
+    #: component. A traversal of the action it overrides (its ``super``)
+    #: that runs in an instance of this component runs this action instead.
+    is_override: bool = dc.field(default=False)
 
 @dc.dataclass(kw_only=True)
 class DataTypeAction(DataTypeClass):

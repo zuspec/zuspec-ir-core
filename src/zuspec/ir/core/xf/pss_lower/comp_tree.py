@@ -279,15 +279,54 @@ class CompLayouts:
             lay.slots.append(("%s.%s" % (key, name), leaf))
         lay.count += sub.count
 
-    def candidates(self, ctx: str, comp: str) -> List[int]:
+    def instances(self, ctx: str, comp: str) -> List[Tuple[int, str]]:
+        """``(offset, type)`` of each instance of component type *comp* in
+        *ctx*'s instance and its subtree, in pre-order (see
+        :meth:`candidates`)."""
+        lay = self.get(ctx)
+        out = [(0, ctx)] if self.is_a(ctx, comp) else []
+        out += sorted((s.inst, s.type_qname) for s in lay.subs.values()
+                      if self.is_a(s.type_qname, comp))
+        return out
+
+    def candidates(self, ctx: str, comp: str, action: Optional[str] = None) -> List[int]:
         """The instances of component type *comp* an action may run in from
         an action of *ctx* (9.1.5.1): *ctx*'s instance itself, if it is a
         *comp*, and every *comp* in its subtree -- as instance offsets from
-        *ctx*'s, in pre-order."""
-        lay = self.get(ctx)
-        out = [0] if self.is_a(ctx, comp) else []
-        out += sorted(s.inst for s in lay.subs.values() if self.is_a(s.type_qname, comp))
-        return out
+        *ctx*'s, in pre-order.
+
+        With *action*, the instances that run *action* itself: one whose type
+        overrides it (``override action``, 9.2.2) runs the override, a
+        different action, there (:meth:`dispatch`)."""
+        return [i for i, t in self.instances(ctx, comp)
+                if action is None or self.dispatch(t, action) == action]
+
+    def dispatch(self, comp: str, action: str) -> str:
+        """The action a traversal of *action* runs as in an instance of
+        component type *comp* (LRM 9.2.2, Ex 61): the ``override action`` of
+        the same name declared by the most derived of *comp*'s types below
+        *action*'s own component that overrides it, else *action*."""
+        if "::" not in action:
+            return action
+        owner, name = action.rsplit("::", 1)
+        for dt in reversed(self.chain(comp)):
+            cq = self.qname_of(dt)
+            if cq == owner:
+                break
+            oq = "%s::%s" % (cq, name)
+            if getattr(self.types.get(oq), "is_override", False) \
+                    and self._action_is_a(oq, action):
+                return oq
+        return action
+
+    def _action_is_a(self, q: str, base: str) -> bool:
+        seen = set()
+        while q is not None and q not in seen:
+            if q == base:
+                return True
+            seen.add(q)
+            q = getattr(getattr(self.types.get(q), "super", None), "ref_name", None)
+        return False
 
 
 def build_comp_tree(layouts: CompLayouts, root: str) -> ScComponentTree:
