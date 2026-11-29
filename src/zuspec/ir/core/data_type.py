@@ -820,6 +820,7 @@ class SyncXingDir(enum.Enum):
     """Direction of a task-to-sync crossing, named for where items go."""
     TO_SYNC   = enum.auto()   # fw_to_sync: task code puts, step() takes
     FROM_SYNC = enum.auto()   # fw_from_sync: step() gives, task code gets
+    NOTIFY    = enum.auto()   # fw_sync_notify: step() gives, subscribers' notify
 
 
 @dc.dataclass(kw_only=True)
