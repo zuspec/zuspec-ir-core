@@ -177,6 +177,9 @@ class TypeLayout:
     #: (id(block), part) -> local scope index, for the scenario pass to mark
     #: the statements that open each block (``ScSeq.scope``, ...)
     scope_of: Dict[Tuple[int, Any], int] = dc.field(default_factory=dict)
+    #: SELECT_BRANCH local scope -> its select's first branch scope (bug 26:
+    #: which branches are alternatives of one select)
+    select_of: Dict[int, int] = dc.field(default_factory=dict)
 
     def _site(self, stmt, iters=()) -> Optional[_Site]:
         found = [s for s in self.sites if s.stmt is stmt and s.iters == tuple(iters)]
@@ -664,8 +667,11 @@ class _Walker:
                       self._scope(kinds[type(s)], scope, s, iters), iters, consts)
             return
         if isinstance(s, ActivitySelect):
+            first = None
             for br in s.branches:
                 sub = self._scope(ScopeKind.SELECT_BRANCH, scope, br, iters)
+                first = sub if first is None else first
+                self.lay.select_of[sub] = first
                 if br.infeasible is None:       # a branch that can never run has no nodes
                     self.walk(br.body, prefix, chain, sub, iters, consts)
             return
@@ -1512,7 +1518,10 @@ class TreeBuilder:
                                              index=into[leaf.name[len(c.field) + 1:]])))
                       for i, leaf in enumerate(play.own)
                       if leaf.path[0] == c.field
-                      and leaf.name[len(c.field) + 1:] in into]
+                      and leaf.name[len(c.field) + 1:] in into
+                      # bug 29: a non-rand leaf (a handle) is the producer's
+                      # exec's to set, after the solve; the pick copies it
+                      and (leaf.rand or stream or state or prev_of is not None)]
                 # M9b1c: a consumer whose instance is a choice runs in *k*
                 # when this producer (laid out relative to *k*) feeds it
                 cslot, coff = self._comp_of(node.id)

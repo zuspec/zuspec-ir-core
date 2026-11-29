@@ -579,11 +579,15 @@ class ScActivityScope(Base):
         parent: The enclosing scope; for a node's ACTIVITY scope, the scope
                 holding the node's first traversal (None for the root's).
         node:   The node whose activity holds it.
+        select: For a SELECT_BRANCH, its select's first branch scope: the
+                branches with one ``select`` are one select's alternatives
+                (None otherwise).
     """
     id: int = dc.field()
     kind: ScopeKind = dc.field()
     parent: Optional[int] = dc.field(default=None)
     node: int = dc.field()
+    select: Optional[int] = dc.field(default=None)
 
     def accept(self, v: 'Visitor') -> None:
         v.visitScActivityScope(self)
