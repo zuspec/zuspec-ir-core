@@ -1610,10 +1610,51 @@ class TreeBuilder:
                 raise UnsupportedConstructError(
                     "bind operands must be two flow-object references of "
                     "actions this activity traverses (11.9)", loc=_loc(b.stmt))
+            cs = self._bind_buffer_leaves(cs, refs)
             bound.update(refs)
             self._bind_pairs.append(tuple(sorted(refs)))
             self._flow_cons.append((cs, ScopeConstraintKind.ACTIVITY, node.id,
                                     sbase + b.scope))
+
+    def _bind_buffer_leaves(self, cs, refs) -> list:
+        """P1.6a: a bound buffer input is the producer's object. A non-rand
+        leaf (a handle) is the producer's exec's to set, after its solve:
+        no equality for it; the input reads the output's value when its
+        node is solved, like a state input. Rand leaves stay equalities."""
+        kind = {}
+        for nid, name in refs:
+            f = next((g for g in action_fields(self._lay[nid].dt, self.layouts.types)
+                      if g.name == name), None)
+            fk = getattr(resolve(f.datatype, self.layouts.types), "flow_kind", None) \
+                if f is not None else None
+            if fk is None or fk.name != "BUFFER":
+                return cs
+            kind[(nid, name)] = f.kind
+
+        def split(c):
+            # `a == b` of two objects is one conjunction of leaf equalities
+            x = c.expr if isinstance(c, ConstraintExpr) else None
+            if isinstance(x, E.ExprBin) and x.op == E.BinOp.And:
+                return split(dc.replace(c, expr=x.lhs)) + split(dc.replace(c, expr=x.rhs))
+            if isinstance(x, E.ExprBool) and x.op == E.BoolOp.And:
+                return [p for v in x.values for p in split(dc.replace(c, expr=v))]
+            return [c]
+        out = []
+        for c in [p for c in cs for p in split(c)]:
+            sl = self._slots(c)
+            leaves = {}
+            for s in sl:
+                nid = self._owner_of(s)
+                if nid is None or s >= self.tree.nodes[nid].base + self.tree.nodes[nid].size:
+                    continue
+                leaf = self._lay[nid].own[s - self.tree.nodes[nid].base]
+                leaves[kind.get((nid, leaf.path[0]))] = (s, leaf)
+            inp, outp = leaves.get(FieldKind.Input), leaves.get(FieldKind.Output)
+            if len(sl) == 2 and inp and outp and not inp[1].rand and not outp[1].rand:
+                self._live_from[inp[0]] = outp[0]
+                continue
+            out.append(c)
+        return out
 
     def _flow_tail(self, outputs, flow_refs, bound) -> None:
         """Stream pairs, the plan's flow binds, and the buffer outputs a
