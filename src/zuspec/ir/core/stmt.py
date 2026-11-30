@@ -46,6 +46,15 @@ class StmtExpr(Stmt):
     expr: Expr = dc.field()
 
 @dc.dataclass(kw_only=True)
+class StmtTargetCode(Stmt):
+    """Target-language text written in the source -- PSS ``exec body C =
+    \"\"\"...\"\"\"`` (LRM 20.5). ``parts`` is the text in order: a ``str``
+    is copied verbatim, an ``Expr`` is a mustache reference (``{{e}}``) whose
+    value a generator substitutes. Only a backend for ``lang`` can run it."""
+    lang: str = dc.field()
+    parts: List[Any] = dc.field(default_factory=list)
+
+@dc.dataclass(kw_only=True)
 class StmtAssign(Stmt):
     targets: List[Expr] = dc.field(default_factory=list)
     value: Expr = dc.field()
