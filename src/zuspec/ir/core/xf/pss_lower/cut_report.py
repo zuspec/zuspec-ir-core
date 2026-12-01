@@ -23,7 +23,8 @@ It also lists the *inexact* cuts bc takes (cut-points §3, step 5): a state
 input or an unbound buffer input reads an object its producer chose
 before, without lookahead to the consumer's constraints on it (13.4.9).
 Where what was chosen fails them, bc infers a producer if one can be
-inferred, else the run fails.
+inferred, else the run fails. An input the tree ties to its producer
+(``cause="flow-tie"``, step 6; ``flow_order``) is exact and not listed.
 
 The report reads the tree only. It changes nothing that is solved.
 """
@@ -34,8 +35,9 @@ import re
 from typing import Dict, List, Optional, Tuple
 
 from ... import expr as E
-from ...scenario import (ScActionTree, ScScopeConstraint, ScScopeProblem, ScopeConstraintKind,
-                         ScopeKind)
+from ...scenario import (ScActionTree, ScScopeConstraint, ScScopeProblem, ScopeConstraintKind)
+from .flow_order import NO_LOOKAHEAD_CAUSES, FlowOrder
+from .flow_order import hidden as _hidden
 
 #: Causes that join through a variable the root owns (``hub``).
 HUB_CAUSES = ("resource-attr", "state-initial", "pool")
@@ -58,6 +60,7 @@ CAUSE_TEXT = {
     "resource-attr": ("a resource attribute shared by its claimers", "13.4.4"),
     "pool": ("a state pool", "12.5"),
     "state-initial": ("a state pool's initial object", "12.5"),
+    "flow-tie": ("a flow object's producer and its reader", "13.4.9"),
     "state-input": ("a state input", "13.3"),
     "buffer-pick": ("a buffer input", "13.4.3"),
     "addr-claim": ("address claims that may overlap", "21.11.6"),
@@ -192,73 +195,6 @@ def piece_of(tree: ScActionTree, cone: ScScopeProblem) -> Piece:
 
 #: Constraints on an input that its producer's output holds as well, or
 #: that the flow machinery generates: they need no lookahead.
-_NOT_LOOKAHEAD = ("object", "domain", "state-input", "state-initial", "buffer-pick",
-                  "inference", "pool")
-
-
-def _hidden(path: str) -> bool:
-    return "$infer" in path
-
-
-_LOOPS = (ScopeKind.LOOP_BODY, ScopeKind.LOOP_BODY_CERTAIN)
-_CONCURRENT = (ScopeKind.PARALLEL, ScopeKind.SCHEDULE)
-
-
-class _Order:
-    """Whether one node's traversal may complete before another's starts,
-    from the activity's structure alone: a site is numbered in statement
-    order among its owner's, a loop repeats what it holds, and a parallel
-    or schedule block's branches run in either order."""
-
-    def __init__(self, tree: ScActionTree):
-        self.tree = tree
-        self.sites: Dict[int, list] = {}
-        for st in tree.sites:
-            self.sites.setdefault(st.target, []).append(st)
-
-    def _chain(self, st) -> list:
-        """*st* and the first site of each node above it, the root's first."""
-        out = [st]
-        while out[-1].owner in self.sites:
-            out.append(self.sites[out[-1].owner][0])
-        return out[::-1]
-
-    def _up(self, scope) -> List[int]:
-        out = []
-        while scope is not None:
-            out.append(scope)
-            scope = self.tree.scopes[scope].parent
-        return out
-
-    def _looped(self, scopes) -> bool:
-        return any(self.tree.scopes[x].kind in _LOOPS for x in scopes)
-
-    def may_precede(self, p: int, c: int) -> bool:
-        for sp in self.sites.get(p, ()):
-            for sc in self.sites.get(c, ()):
-                if p == c:
-                    if self._looped(self._up(sc.scope)):
-                        return True
-                    continue
-                kp, kc = self._chain(sp), self._chain(sc)
-                i = 0
-                while i < min(len(kp), len(kc)) and kp[i] is kc[i]:
-                    i += 1
-                if i == len(kp) or i == len(kc):
-                    # one holds the other: the inner runs inside the outer's
-                    # traversal, unless a loop repeats the outer
-                    if self._looped(self._up((kp if i == len(kp) else kc)[-1].scope)):
-                        return True
-                    continue
-                a, b = kp[i], kc[i]
-                ub = set(self._up(b.scope))
-                common = next(x for x in self._up(a.scope) if x in ub)
-                if (self._looped(self._up(common))
-                        or self.tree.scopes[common].kind in _CONCURRENT or a.id < b.id):
-                    return True
-        return False
-
-
 def inexact_cuts(tree: ScActionTree) -> List[Inexact]:
     """The flow inputs bc passes between nodes without lookahead (§3): a
     state input reads its pool's current object and an unbound buffer
@@ -268,7 +204,7 @@ def inexact_cuts(tree: ScActionTree) -> List[Inexact]:
     nodes = tree.nodes
     pool_of = {s: p.id for p in tree.pools for s in p.slots}
     pools = {p.id: p for p in tree.pools}
-    order = _Order(tree)
+    order = FlowOrder(tree)
 
     def producers(attr: str, pids: set, c: int) -> List[str]:
         return [n.path for n in nodes if not _hidden(n.path)
@@ -306,11 +242,13 @@ def inexact_cuts(tree: ScActionTree) -> List[Inexact]:
                 hid = (node.path + "." if node.path else "") + ref + "$infer"
                 inferred = any(nodes[m].path.startswith(hid) for m in cone.nodes)
             prods = producers("state_writes" if kind == "state" else "buffer_writes", pids, nid)
-            if not prods:
-                continue
+            if not prods or any(c.kind == ScopeConstraintKind.FLOW and c.owner == nid
+                                and slots.intersection(_slots(c.constraint, []))
+                                for c in cone.constraints):
+                continue                     # none, or tied to it: exact (step 6)
             locs, count = [], 0
             for c in cone.constraints:
-                if (c.cause or c.kind.value) in _NOT_LOOKAHEAD:
+                if (c.cause or c.kind.value) in NO_LOOKAHEAD_CAUSES:
                     continue
                 if not slots.intersection(_slots(c.constraint, [])):
                     continue

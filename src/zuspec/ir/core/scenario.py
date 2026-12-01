@@ -796,6 +796,10 @@ class ScopeConstraintKind(enum.Enum):
                            # (13.4.5, P1-D4): while the node exists
     INFER    = "infer"     # an inferred node's output is the input it feeds
                            # (M9a3): while bc runs the inferred node
+    FLOW     = "flow"      # a flow tie (pssc cut-points step 6): a reader's
+                           # state or buffer input is what its producer
+                           # outputs; the owner is the reader, and the tie
+                           # holds while it is not yet solved
 
 
 #: Instances per busy-mask variable (ScScopeVar.busy_word): 63, since the

@@ -64,6 +64,7 @@ from .layout import resolve as _rtype
 from .layout import (action_fields, domain_expr, is_ref, leaf_domain, object_layout, resolve,
                      struct_functions, subst_names, object_leaves)
 from .flow_checks import FlowChecks
+from .flow_order import NO_LOOKAHEAD_CAUSES, FlowOrder, hidden
 from .icl import IclTable
 from .infer import MAX_DEPTH, MAX_SLOTS, InferPlanner
 from .pools import PoolTable
@@ -816,6 +817,9 @@ class TreeBuilder:
         self._live_from: Dict[int, int] = {}
         #: B5d: a picked buffer input's leaf slot -> the node's pick index
         self._pick_of: Dict[int, int] = {}
+        #: each state input and ``prev``: (node, pool id, current-object
+        #: slot -> the slot reading it), for the flow ties (``_ties``)
+        self._state_reads: List[Tuple[int, int, Dict[int, int]]] = []
         self._flow()
         self._exec_claims()
         self._claim_disjoint()
@@ -1974,6 +1978,8 @@ class TreeBuilder:
         if f.kind == FieldKind.Input:
             for name, cur in zip(pool.leaves, pool.slots):
                 self._live_from[by_name[name]] = cur
+            self._state_reads.append((node.id, pid, {
+                cur: by_name[name] for name, cur in zip(pool.leaves, pool.slots)}))
         else:
             if "initial" in by_name:
                 self._flow_cons.append(([ConstraintExpr(expr=E.ExprBin(
@@ -1992,6 +1998,8 @@ class TreeBuilder:
                     name="%s%s.prev.%s" % (node.path + "." if node.path else "", f.name, name),
                     node=node.id, slot=aux, width=dom.width, signed=dom.signed,
                     rand=False, live_from=cur))
+            self._state_reads.append((node.id, pid, {
+                cur: prev[name] for name, cur in zip(pool.leaves, pool.slots)}))
             node.state_writes.append(ScStateWrite(
                 ref=f.name, src=[by_name[n] for n in pool.leaves],
                 pools=[(k, pid) for k, _ in pools]))
@@ -2191,7 +2199,8 @@ class TreeBuilder:
                       and getattr(getattr(_rtype(f.datatype, self.layouts.types),
                                           "flow_kind", None), "name", None) == "BUFFER"}
             # a flow object's own type constraints, which its producer's
-            # output holds too (the cut report tells them apart)
+            # output holds too (the cut report tells them apart); not one
+            # over `prev`, which ties the object to the one before it
             refs = {f.name for f in action_fields(lay.dt, self.layouts.types) if is_ref(f)}
             for prefix, fn in constraint_sites(type_constraints(lay.dt, self.layouts.types), lay.dt,
                                                self.layouts.types):
@@ -2222,7 +2231,8 @@ class TreeBuilder:
                     softs.extend(((-depth, 0, -len(prefix), seq), c) for c in cs
                                  if isinstance(c, ConstraintSoft))
                     add(cs, ScopeConstraintKind.TYPE, node.id,
-                        cause="object" if prefix and prefix[0] in refs else "")
+                        cause="object" if prefix and prefix[0] in refs
+                        and not mentions_prev(st) else "")
             # A rand leaf holds only its type's values (an enum's members),
             # wherever it is solved.
             for i, leaf in enumerate(lay.own):
@@ -2290,6 +2300,97 @@ class TreeBuilder:
         for ps, cs, owner in self._perm_cons:
             if not held_false.get(ps, False):
                 add(cs, ScopeConstraintKind.TYPE, owner, cause="addr-claim-permanent")
+        for cs, reader in self._ties(out):
+            add(cs, ScopeConstraintKind.FLOW, reader, cause="flow-tie")
+        return out
+
+    def _rand_leaf(self, slot: int) -> bool:
+        nid = self._owner_of(slot)
+        if nid is None or slot in self._aux:
+            return False
+        return self._lay[nid].own[slot - self.tree.nodes[nid].base].rand
+
+    @staticmethod
+    def _eq(a: int, b: int) -> ConstraintExpr:
+        return ConstraintExpr(expr=E.ExprBin(
+            lhs=E.ExprRefField(base=E.TypeExprRefSelf(), index=a), op=E.BinOp.Eq,
+            rhs=E.ExprRefField(base=E.TypeExprRefSelf(), index=b)))
+
+    def _ties(self, cons) -> List[Tuple[list, int]]:
+        """Flow ties (pssc cut-points step 6): a state input, a ``prev``, or
+        an unbound buffer input is what its producer outputs, as a
+        ``bind`` is, so the producer's solve looks ahead to the reader's
+        constraints on it (13.4.9). One is added only where a constraint
+        needing lookahead reads the input (not its object type's) and the
+        activity says which producer that is (``FlowOrder``): for a state,
+        the latest writer before the reader; for a buffer, every producer
+        that may run before it, each surely once, one of them picked by a
+        selector. The reader owns the tie, which holds until it is solved;
+        bc drops a tie that leaves no solution (inference may still find a
+        producer). Leaves an exec computes are not tied (a granted cut).
+        Returns ``(constraints, reader)`` pairs."""
+        tree = self.tree
+        needs = set()
+        for c in cons:
+            if c.cause not in NO_LOOKAHEAD_CAUSES:
+                needs.update(self._slots(c.constraint))
+        order = FlowOrder(tree)
+        out: List[Tuple[list, int]] = []
+        writers: Dict[int, List[int]] = {}
+        for n in tree.nodes:
+            if hidden(n.path):
+                continue                     # inferred: runs only when a read fails
+            for w in n.state_writes:
+                for pid in {p for _, p in w.pools}:
+                    writers.setdefault(pid, []).append(n.id)
+        for nid, pid, by_cur in self._state_reads:
+            if hidden(tree.nodes[nid].path) or not needs.intersection(by_cur.values()):
+                continue
+            w = order.latest(nid, sorted(set(writers.get(pid, ()))))
+            if w is None:
+                continue
+            sw = [x for x in tree.nodes[w].state_writes if {p for _, p in x.pools} == {pid}]
+            if len(sw) != 1:
+                continue
+            eqs = [self._eq(by_cur[cur], src) for cur, src
+                   in zip(tree.pools[pid].slots, sw[0].src)
+                   if cur in by_cur and self._rand_leaf(src)]
+            if eqs:
+                out.append((eqs, nid))
+        for n in tree.nodes:
+            for pk in n.picks:
+                pids = {p for _, p in pk.pools}
+                if hidden(n.path) or len(pids) != 1 or not needs.intersection(pk.slots):
+                    continue
+                prods = [(m, w) for m in tree.nodes if not hidden(m.path)
+                         for w in m.buffer_writes if pids & {p for _, p in w.pools}
+                         and order.may_precede(m.id, n.id)]
+                if not prods or not all(
+                        {p for _, p in w.pools} == pids
+                        and order.certain_before(m.id, n.id, once=True)
+                        for m, w in prods):
+                    continue
+                terms = [[self._eq(s, src) for s, src in zip(pk.slots, w.src)
+                          if self._rand_leaf(s) and self._rand_leaf(src)] for _, w in prods]
+                if not all(terms):
+                    continue
+                if len(terms) == 1:
+                    out.append((terms[0], n.id))
+                    continue
+                # which producer's object it will pick: free until it is
+                # picked, so a later producer looks ahead only when no
+                # earlier one's object will do
+                sel = self._new_aux(n.id)
+                self._aux_vars.setdefault(n.id, []).append(ScScopeVar(
+                    name="%s%s$src" % ((n.path + ".") if n.path else "", pk.ref),
+                    node=n.id, slot=sel, width=32, rand=True))
+                ref = E.ExprRefField(base=E.TypeExprRefSelf(), index=sel)
+                cs = [ConstraintExpr(expr=E.ExprBin(lhs=ref, op=E.BinOp.Lt,
+                                                    rhs=E.ExprConstant(value=len(terms))))]
+                cs += [ConstraintImplies(
+                    antecedent=E.ExprBin(lhs=ref, op=E.BinOp.Eq, rhs=E.ExprConstant(value=k)),
+                    body=t) for k, t in enumerate(terms)]
+                out.append((cs, n.id))
         return out
 
     def _cones(self) -> None:
