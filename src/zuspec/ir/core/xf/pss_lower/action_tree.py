@@ -782,8 +782,19 @@ class TreeBuilder:
         #: executor groups). None: claims are not assigned
         self.claims = claims
 
+    def _reads_prev(self, adt, sdt) -> bool:
+        """``_reads_prev`` of an action and a state type, memoized."""
+        key = (id(adt), id(sdt))
+        got = self._rp_memo.get(key)
+        if got is None or got[0] is not adt or got[1] is not sdt:
+            got = self._rp_memo[key] = (adt, sdt, _reads_prev(adt, sdt, self.layouts.types))
+        return got[2]
+
     def build(self, root: str, qname: str) -> ScActionTree:
         self.tree = ScActionTree(root=root, type_qname=qname)
+        self._slots_memo: Dict[int, tuple] = {}
+        self._prev_memo: Dict[int, tuple] = {}
+        self._rp_memo: Dict[tuple, tuple] = {}
         self._lay: Dict[int, TypeLayout] = {}
         self._scope_base: Dict[int, int] = {}
         self._child: Dict[Tuple[int, str], int] = {}
@@ -1223,8 +1234,18 @@ class TreeBuilder:
                 return n.id
         return None
 
+    def _slots(self, c) -> Tuple[int, ...]:
+        """The slots *c* reads. Memoized: each constraint is asked several
+        times (its nodes, the cone's variables, the ties)."""
+        got = self._slots_memo.get(id(c))
+        if got is not None and got[0] is c:
+            return got[1]
+        sl = self._slots_of(c)
+        self._slots_memo[id(c)] = (c, sl)
+        return sl
+
     @staticmethod
-    def _slots(c) -> List[int]:
+    def _slots_of(c) -> Tuple[int, ...]:
         out: List[int] = []
 
         def walk(x):
@@ -1240,7 +1261,15 @@ class TreeBuilder:
                     else:
                         walk(v)
         walk(c)
-        return out
+        return tuple(out)
+
+    def _mentions_prev(self, st) -> bool:
+        """``mentions_prev``, memoized: a type's statements are asked once
+        per node of the type."""
+        got = self._prev_memo.get(id(st))
+        if got is None or got[0] is not st:
+            got = self._prev_memo[id(st)] = (st, mentions_prev(st))
+        return got[1]
 
     # -- components -----------------------------------------------------------
 
@@ -1631,9 +1660,8 @@ class TreeBuilder:
                             work.append((pn, c.inst, g,
                                          self._infer.state_slots(c.inst, c.action, g.name),
                                          True, depth + 1, budget, None))
-                        elif g.kind == FieldKind.Output and _reads_prev(
-                                play.dt, resolve(g.datatype, self.layouts.types),
-                                self.layouts.types):
+                        elif g.kind == FieldKind.Output and self._reads_prev(
+                                play.dt, resolve(g.datatype, self.layouts.types)):
                             work.append((pn, c.inst, g,
                                          self._infer.state_slots(c.inst, c.action, g.name),
                                          True, depth + 1, budget, g.name))
@@ -2218,7 +2246,7 @@ class TreeBuilder:
                              self._leaves_under(node.id, path, dict(lay.fields))],
                             lambda v, r=resolve, p=prefix: resolve_refs(v, r, p)))
                         continue
-                    if (mentions_prev(st) and prefix
+                    if (self._mentions_prev(st) and prefix
                             and (node.id, prefix[0]) not in self._prev):
                         # A state input's `prev` held when it was written.
                         continue
@@ -2232,7 +2260,7 @@ class TreeBuilder:
                                  if isinstance(c, ConstraintSoft))
                     add(cs, ScopeConstraintKind.TYPE, node.id,
                         cause="object" if prefix and prefix[0] in refs
-                        and not mentions_prev(st) else "")
+                        and not self._mentions_prev(st) else "")
             # A rand leaf holds only its type's values (an enum's members),
             # wherever it is solved.
             for i, leaf in enumerate(lay.own):
