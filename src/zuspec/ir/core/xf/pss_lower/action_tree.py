@@ -352,6 +352,31 @@ def _pick_elements(stmts, sizes: Dict[str, int], counts: Dict[str, int]) -> None
                 count=E.ExprConstant(value=sizes[coll.attr]),
                 index_var=s.index_var, body=s.body, loc=getattr(s, "loc", None))
         if isinstance(s, ActivityRepeat):
+            if s.index_var and _indexes_handles(s.body, s.index_var, sizes):
+                # The index picks a different element, a different node, on
+                # each iteration. A loop body's nodes are reset on each
+                # iteration (13.4.8), so `c[i]` in one body would leave no
+                # element committed for the next to be constrained against:
+                # unroll it, as a labeled `replicate` is, one block per
+                # iteration with the index fixed.
+                if not (isinstance(s.count, E.ExprConstant)
+                        and isinstance(s.count.value, int)):
+                    raise UnsupportedConstructError(
+                        "a loop whose index %r picks elements of a handle array "
+                        "must have a constant count" % s.index_var, loc=_loc(s))
+                n, h = _index_bound(s.body, s.index_var, sizes)
+                if s.count.value > n:
+                    raise UnsupportedConstructError(
+                        "%s[%s] runs past the end of the handle array %r (size %d): "
+                        "the loop counts to %d" % (h, s.index_var, h, n, s.count.value),
+                        loc=_loc(s))
+                its = [ActivitySequenceBlock(
+                    stmts=subst_names(list(s.body), {s.index_var: i}),
+                    loc=getattr(s, "loc", None)) for i in range(s.count.value)]
+                stmts[k] = ActivitySequenceBlock(stmts=its, loc=getattr(s, "loc", None))
+                for it in its:
+                    _pick_elements(it.stmts, sizes, counts)
+                continue
             c = dict(counts)
             if s.index_var:
                 c.pop(s.index_var, None)
@@ -367,6 +392,26 @@ def _pick_elements(stmts, sizes: Dict[str, int], counts: Dict[str, int]) -> None
             _pick_elements(getattr(br, "body", None) or [], sizes, counts)
         for case in getattr(s, "cases", None) or []:
             _pick_elements(case.body, sizes, counts)
+
+
+def _index_name(x) -> Optional[str]:
+    return (x.name if isinstance(x, E.ExprRefLocal) else
+            x.attr if isinstance(x, E.ExprAttribute)
+            and isinstance(x.value, E.TypeExprRefSelf) else None)
+
+
+def _indexes_handles(body, var: str, sizes: Dict[str, int]) -> bool:
+    """Whether a traversal in *body* indexes a handle array by *var*."""
+    return any(isinstance(s, ActivityTraversal) and s.handle in sizes
+               and _index_name(s.index) == var for s in _activity_stmts(body))
+
+
+def _index_bound(body, var: str, sizes: Dict[str, int]) -> Tuple[int, str]:
+    """The size and name of the smallest handle array *body* indexes by
+    *var*: the count the loop may not exceed (8.8.2)."""
+    return min((sizes[s.handle], s.handle) for s in _activity_stmts(body)
+               if isinstance(s, ActivityTraversal) and s.handle in sizes
+               and _index_name(s.index) == var)
 
 
 def _activity_stmts(stmts):
