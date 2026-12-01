@@ -873,6 +873,14 @@ class ScScopeConstraint(Base):
         owner:      The node whose type, activity or traversal declares it.
         scope:      ACTIVITY: the scope it is declared in.
         site:       WITH: the traversal it belongs to.
+        cause:      The construct that made it, for reports (the cut
+                    report): its kind's value, or one of ``domain``,
+                    ``default``, ``comp-choice``, ``comp-with``,
+                    ``comp-attr``, ``executor-claim``, ``inference``,
+                    ``bind``, ``stream``, ``pool``, ``state-initial``,
+                    ``state-input``, ``buffer-pick``, ``resource-claim``,
+                    ``resource-attr``, ``addr-claim``,
+                    ``addr-claim-permanent``. Never read when solving.
     """
     constraint: 'Constraint' = dc.field()
     nodes: List[int] = dc.field(default_factory=list)
@@ -880,6 +888,7 @@ class ScScopeConstraint(Base):
     owner: int = dc.field(default=0)
     scope: Optional[int] = dc.field(default=None)
     site: Optional[int] = dc.field(default=None)
+    cause: str = dc.field(default="", compare=False)
 
     def accept(self, v: 'Visitor') -> None:
         v.visitScScopeConstraint(self)

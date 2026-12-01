@@ -758,14 +758,14 @@ class TreeBuilder:
         #: (node, state output ref) -> its ``prev`` object: leaf -> slot
         self._prev: Dict[Tuple[int, str], Dict[str, int]] = {}
         #: (node, constraint) tying a read to the node's choice of instance
-        self._comp_ties: List[Tuple[int, Any]] = []
+        self._comp_ties: List[Tuple[int, Any, str]] = []
         for n in self.tree.nodes:
             if len(n.comp) > 1:
                 n.comp_slot = self.tree.size
                 self._aux[n.comp_slot] = n.id
                 self.tree.size += 1
         #: B5: constraints flow objects and claims add, as ``add`` takes them
-        self._flow_cons: List[Tuple[list, ScopeConstraintKind, int, Optional[int]]] = []
+        self._flow_cons: List[Tuple[list, ScopeConstraintKind, int, Optional[int], str]] = []
         #: B5: a state input's leaf slot -> its pool's current-object slot
         self._live_from: Dict[int, int] = {}
         #: B5d: a picked buffer input's leaf slot -> the node's pick index
@@ -905,7 +905,8 @@ class TreeBuilder:
                 cs = [ConstraintExpr(expr=apart(a, sa, b, sb))
                       for sp, a, sa in claims[n] for sq, b, sb in claims[m] if sp == sq]
                 if cs:
-                    self._flow_cons.append((cs, ScopeConstraintKind.TYPE, owner, None))
+                    self._flow_cons.append((cs, ScopeConstraintKind.TYPE, owner, None,
+                                            "addr-claim"))
 
     def _exec_claims(self) -> None:
         """A node with an executor claim (its ``$exec`` leaf) is assigned one
@@ -970,7 +971,7 @@ class TreeBuilder:
             self._needs_cone.add(n.id)
             self._comp_ties.append((n.id, ConstraintExpr(
                 expr=terms[0] if len(terms) == 1 else
-                E.ExprBool(op=E.BoolOp.Or, values=terms))))
+                E.ExprBool(op=E.BoolOp.Or, values=terms)), "executor-claim"))
 
     def _field_type(self, qname: str, path: Tuple[str, ...]) -> Any:
         """The declared type (unresolved) of attribute *path* of action *qname*."""
@@ -1275,7 +1276,7 @@ class TreeBuilder:
                     orelse=sel)
             self._comp_ties.append((nid, ConstraintExpr(expr=E.ExprBin(
                 lhs=E.ExprRefField(base=E.TypeExprRefSelf(), index=val),
-                op=E.BinOp.Eq, rhs=sel))))
+                op=E.BinOp.Eq, rhs=sel)), "comp-attr"))
         self._aux_reads[key] = val
         return val
 
@@ -1431,7 +1432,7 @@ class TreeBuilder:
                                    index=into[leaf.name[len(field) + 1:]])))
                 for i, leaf in enumerate(play.own)
                 if leaf.path[0] == field and leaf.name[len(field) + 1:] in into],
-                ScopeConstraintKind.INFER, pid, None))
+                ScopeConstraintKind.INFER, pid, None, "inference"))
         self._flow_tail(outputs, flow_refs, bound)
 
     def _infer_nodes(self, bound, unpaired=()) -> List[ScActionNode]:
@@ -1549,7 +1550,8 @@ class TreeBuilder:
                 if prev_of is not None:
                     self._prev_infer_pending.append((pid, c.field, play, node.id, prev_of))
                 else:
-                    self._flow_cons.append((cs, ScopeConstraintKind.INFER, pid, None))
+                    self._flow_cons.append((cs, ScopeConstraintKind.INFER, pid, None,
+                                            "inference"))
                 nids.append(pid)
                 pf = {g.name: g for g in action_fields(play.dt, self.layouts.types)}
                 for d in c.needs:
@@ -1614,7 +1616,7 @@ class TreeBuilder:
             bound.update(refs)
             self._bind_pairs.append(tuple(sorted(refs)))
             self._flow_cons.append((cs, ScopeConstraintKind.ACTIVITY, node.id,
-                                    sbase + b.scope))
+                                    sbase + b.scope, "bind"))
 
     def _bind_buffer_leaves(self, cs, refs) -> list:
         """P1.6a: a bound buffer input is the producer's object. A non-rand
@@ -1790,7 +1792,7 @@ class TreeBuilder:
             if cs:
                 sc = o[3]
                 self._flow_cons.append((cs, ScopeConstraintKind.ACTIVITY,
-                                        tree.scopes[sc].node, sc))
+                                        tree.scopes[sc].node, sc, "stream"))
 
     def _same_pool(self, o, i) -> list:
         """Stream partners exchange through one pool (LRM 13.2 c): where
@@ -1873,7 +1875,7 @@ class TreeBuilder:
             held = domain_expr(slot, dom)
             if held is not None:
                 self._flow_cons.append(([ConstraintExpr(expr=held)],
-                                        ScopeConstraintKind.TYPE, 0, None))
+                                        ScopeConstraintKind.TYPE, 0, None, "pool"))
         sp.init_slots = [init[n] for n in sp.leaves]
         # The initial object: `initial` is true, and the type's constraints
         # hold on it (12.5).
@@ -1890,7 +1892,7 @@ class TreeBuilder:
             for s in getattr(fn, "body", []) or []:
                 if not mentions_prev(s):        # vacuous on the initial object
                     cs.extend(stmt_to_constraints(s, resolve_init, fn))
-        self._flow_cons.append((cs, ScopeConstraintKind.TYPE, 0, None))
+        self._flow_cons.append((cs, ScopeConstraintKind.TYPE, 0, None, "state-initial"))
         self._needs_cone.add(0)
         return pid
 
@@ -1916,7 +1918,7 @@ class TreeBuilder:
                 self._flow_cons.append(([ConstraintExpr(expr=E.ExprBin(
                     lhs=E.ExprRefField(base=E.TypeExprRefSelf(), index=by_name["initial"]),
                     op=E.BinOp.Eq, rhs=E.ExprConstant(value=0)))],
-                    ScopeConstraintKind.TYPE, node.id, None))
+                    ScopeConstraintKind.TYPE, node.id, None, "state-input"))
             # `prev` (13.3): the pool's current object when the node is
             # solved, read like a state input.
             dom_of = {leaf.name[len(f.name) + 1:]: leaf for _, leaf in leaves}
@@ -1968,7 +1970,7 @@ class TreeBuilder:
             cs.append(eq if len(pids) == 1 else ConstraintImplies(
                 antecedent=E.ExprBin(lhs=comp, op=E.BinOp.Eq, rhs=E.ExprConstant(value=k)),
                 body=[eq]))
-        self._flow_cons.append((cs, ScopeConstraintKind.TYPE, node.id, None))
+        self._flow_cons.append((cs, ScopeConstraintKind.TYPE, node.id, None, "buffer-pick"))
         self._needs_cone.add(node.id)
 
     def _claims(self, node, f, leaves) -> None:
@@ -2039,7 +2041,8 @@ class TreeBuilder:
             cs = body if len(pools) == 1 else [ConstraintImplies(
                 antecedent=E.ExprBin(lhs=comp, op=E.BinOp.Eq, rhs=E.ExprConstant(value=k)),
                 body=body)]
-            self._flow_cons.append((cs, ScopeConstraintKind.TYPE, node.id, None))
+            self._flow_cons.append((cs, ScopeConstraintKind.TYPE, node.id, None,
+                                    "resource-claim"))
         for other in node.claims:
             # one action never claims one instance twice
             ne = [ConstraintExpr(expr=E.ExprBin(
@@ -2053,7 +2056,8 @@ class TreeBuilder:
                     lhs=comp, op=E.BinOp.Eq, rhs=E.ExprConstant(value=k)), body=ne)
                     for k in same]
             if cs:
-                self._flow_cons.append((cs, ScopeConstraintKind.TYPE, node.id, None))
+                self._flow_cons.append((cs, ScopeConstraintKind.TYPE, node.id, None,
+                                        "resource-claim"))
         node.claims.append(claim)
         self._needs_cone.add(node.id)
 
@@ -2084,7 +2088,8 @@ class TreeBuilder:
                     held = domain_expr(slot, dom)
                     if held is not None:
                         self._flow_cons.append(([ConstraintExpr(expr=held)],
-                                                ScopeConstraintKind.TYPE, 0, None))
+                                                ScopeConstraintKind.TYPE, 0, None,
+                                                "resource-attr"))
                 self._needs_cone.add(0)
             mine = E.ExprRefField(base=E.TypeExprRefSelf(), index=s)
             for k, slot in enumerate(slots):
@@ -2102,11 +2107,12 @@ class TreeBuilder:
         tree = self.tree
         out: List[ScScopeConstraint] = []
 
-        def add(cs, kind, owner, scope=None, site=None):
+        def add(cs, kind, owner, scope=None, site=None, cause=""):
             for c in cs:
                 nodes = sorted({self._owner_of(s) for s in self._slots(c)} - {None})
                 out.append(ScScopeConstraint(constraint=c, nodes=nodes, kind=kind,
-                                             owner=owner, scope=scope, site=site))
+                                             owner=owner, scope=scope, site=site,
+                                             cause=cause or kind.value))
 
         defaults: List[D.DefaultStmt] = []
         softs = []
@@ -2158,7 +2164,8 @@ class TreeBuilder:
                 held = leaf.rand and domain_expr(
                     node.base + i, leaf_domain(leaf, self.layouts.types))
                 if held:
-                    add([ConstraintExpr(expr=held)], ScopeConstraintKind.TYPE, node.id)
+                    add([ConstraintExpr(expr=held)], ScopeConstraintKind.TYPE, node.id,
+                        cause="domain")
             for ac in lay.constraints:
                 r = self._resolver(node.id, ac.names)
                 for e in ac.stmt.constraints:
@@ -2174,18 +2181,18 @@ class TreeBuilder:
                 if self._owner_of(s) != d.owner:
                     self._needs_cone.add(self._owner_of(s))
         for d, c in D.equalities(defaults):
-            add([c], ScopeConstraintKind.TYPE, d.owner)
+            add([c], ScopeConstraintKind.TYPE, d.owner, cause="default")
         for node in tree.nodes:
             if node.comp_slot is not None:
                 add([ConstraintExpr(expr=self._comp_choice(node.id))],
-                    ScopeConstraintKind.COMP, node.id)
+                    ScopeConstraintKind.COMP, node.id, cause="comp-choice")
         for site in tree.sites:
             if site.id not in self._site_src:
                 continue                     # an inferred node's (M9a3)
             ce = self._comp_with(site)
             if ce is not None:
                 add([ConstraintExpr(expr=ce)], ScopeConstraintKind.WITH,
-                    site.owner, site=site.id)
+                    site.owner, site=site.id, cause="comp-with")
             stmt = self._site_src[site.id]
             if not getattr(stmt.stmt, "inline_constraints", None):
                 continue
@@ -2205,10 +2212,10 @@ class TreeBuilder:
                 add(cs, ScopeConstraintKind.WITH, site.owner, site=site.id)
         for rank, (_, c) in enumerate(sorted(softs, key=lambda kc: kc[0])):
             c.rank = rank
-        for nid, tie in self._comp_ties:
-            add([tie], ScopeConstraintKind.COMP, nid)
-        for cs, kind, owner, scope in self._flow_cons:
-            add(cs, kind, owner, scope=scope)
+        for nid, tie, cause in self._comp_ties:
+            add([tie], ScopeConstraintKind.COMP, nid, cause=cause)
+        for cs, kind, owner, scope, cause in self._flow_cons:
+            add(cs, kind, owner, scope=scope, cause=cause)
         # A permanent field held only by `== 0` (the library's default) never
         # outlives its action: its claims in sequence need no solve together.
         held_false = {}
@@ -2217,7 +2224,7 @@ class TreeBuilder:
                 held_false[s] = held_false.get(s, True) and _is_eq_zero(c.constraint, s)
         for ps, cs, owner in self._perm_cons:
             if not held_false.get(ps, False):
-                add(cs, ScopeConstraintKind.TYPE, owner)
+                add(cs, ScopeConstraintKind.TYPE, owner, cause="addr-claim-permanent")
         return out
 
     def _cones(self) -> None:
