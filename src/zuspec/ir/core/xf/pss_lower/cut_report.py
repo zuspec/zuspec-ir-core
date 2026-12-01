@@ -19,6 +19,12 @@ source location, and how the cone's size scales:
     Grown by inference (14.1): bounded by the model's producer types and
     ``infer.MAX_DEPTH``, not by the scenario's length.
 
+It also lists the *inexact* cuts bc takes (cut-points §3, step 5): a state
+input or an unbound buffer input reads an object its producer chose
+before, without lookahead to the consumer's constraints on it (13.4.9).
+Where what was chosen fails them, bc infers a producer if one can be
+inferred, else the run fails.
+
 The report reads the tree only. It changes nothing that is solved.
 """
 from __future__ import annotations
@@ -28,7 +34,8 @@ import re
 from typing import Dict, List, Optional, Tuple
 
 from ... import expr as E
-from ...scenario import ScActionTree, ScScopeConstraint, ScScopeProblem, ScopeConstraintKind
+from ...scenario import (ScActionTree, ScScopeConstraint, ScScopeProblem, ScopeConstraintKind,
+                         ScopeKind)
 
 #: Causes that join through a variable the root owns (``hub``).
 HUB_CAUSES = ("resource-attr", "state-initial", "pool")
@@ -56,6 +63,7 @@ CAUSE_TEXT = {
     "addr-claim": ("address claims that may overlap", "21.11.6"),
     "addr-claim-permanent": ("a permanent address claim", "21.11.6"),
     "default": ("a `default` set from another action", "13.1.11"),
+    "object": ("a constraint of a flow object's type", "13.4.9"),
     "type": ("a constraint of the action's type", "13.4.9"),
     "domain": ("a field's domain", "13.4.9"),
 }
@@ -86,12 +94,27 @@ class Piece:
 
 
 @dc.dataclass
+class Inexact:
+    """A flow input whose producers choose its values without lookahead to
+    the constraints its consumer puts on it."""
+    kind: str                              # "state" or "buffer"
+    consumer: str                          # node path
+    ref: str                               # its input reference
+    pool: str
+    producers: List[str]                   # explicit nodes outputting to the pool
+    locs: List[Tuple[Optional[str], int, int]]  # the consumer's constraints on it
+    count: int                             # how many such constraints
+    inferred: bool                         # a producer can be inferred instead
+
+
+@dc.dataclass
 class CutReport:
     """The pieces of one exported action's activation."""
     export: str
     n_nodes: int
     alone: List[str]                       # nodes solved by themselves
     pieces: List[Piece]
+    inexact: List[Inexact] = dc.field(default_factory=list)
 
     def largest(self) -> Optional[Piece]:
         return max(self.pieces, key=lambda p: (len(p.nodes), p.n_vars), default=None)
@@ -167,6 +190,142 @@ def piece_of(tree: ScActionTree, cone: ScScopeProblem) -> Piece:
                  repeated=repeated, merges=sorted(merges.values(), key=lambda m: -m.count))
 
 
+#: Constraints on an input that its producer's output holds as well, or
+#: that the flow machinery generates: they need no lookahead.
+_NOT_LOOKAHEAD = ("object", "domain", "state-input", "state-initial", "buffer-pick",
+                  "inference", "pool")
+
+
+def _hidden(path: str) -> bool:
+    return "$infer" in path
+
+
+_LOOPS = (ScopeKind.LOOP_BODY, ScopeKind.LOOP_BODY_CERTAIN)
+_CONCURRENT = (ScopeKind.PARALLEL, ScopeKind.SCHEDULE)
+
+
+class _Order:
+    """Whether one node's traversal may complete before another's starts,
+    from the activity's structure alone: a site is numbered in statement
+    order among its owner's, a loop repeats what it holds, and a parallel
+    or schedule block's branches run in either order."""
+
+    def __init__(self, tree: ScActionTree):
+        self.tree = tree
+        self.sites: Dict[int, list] = {}
+        for st in tree.sites:
+            self.sites.setdefault(st.target, []).append(st)
+
+    def _chain(self, st) -> list:
+        """*st* and the first site of each node above it, the root's first."""
+        out = [st]
+        while out[-1].owner in self.sites:
+            out.append(self.sites[out[-1].owner][0])
+        return out[::-1]
+
+    def _up(self, scope) -> List[int]:
+        out = []
+        while scope is not None:
+            out.append(scope)
+            scope = self.tree.scopes[scope].parent
+        return out
+
+    def _looped(self, scopes) -> bool:
+        return any(self.tree.scopes[x].kind in _LOOPS for x in scopes)
+
+    def may_precede(self, p: int, c: int) -> bool:
+        for sp in self.sites.get(p, ()):
+            for sc in self.sites.get(c, ()):
+                if p == c:
+                    if self._looped(self._up(sc.scope)):
+                        return True
+                    continue
+                kp, kc = self._chain(sp), self._chain(sc)
+                i = 0
+                while i < min(len(kp), len(kc)) and kp[i] is kc[i]:
+                    i += 1
+                if i == len(kp) or i == len(kc):
+                    # one holds the other: the inner runs inside the outer's
+                    # traversal, unless a loop repeats the outer
+                    if self._looped(self._up((kp if i == len(kp) else kc)[-1].scope)):
+                        return True
+                    continue
+                a, b = kp[i], kc[i]
+                ub = set(self._up(b.scope))
+                common = next(x for x in self._up(a.scope) if x in ub)
+                if (self._looped(self._up(common))
+                        or self.tree.scopes[common].kind in _CONCURRENT or a.id < b.id):
+                    return True
+        return False
+
+
+def inexact_cuts(tree: ScActionTree) -> List[Inexact]:
+    """The flow inputs bc passes between nodes without lookahead (§3): a
+    state input reads its pool's current object and an unbound buffer
+    input picks a completed one, each pinned when the consumer is solved.
+    One is listed when an explicit action outputs to its pool and a
+    constraint of the consumer's, other than its object type's, reads it."""
+    nodes = tree.nodes
+    pool_of = {s: p.id for p in tree.pools for s in p.slots}
+    pools = {p.id: p for p in tree.pools}
+    order = _Order(tree)
+
+    def producers(attr: str, pids: set, c: int) -> List[str]:
+        return [n.path for n in nodes if not _hidden(n.path)
+                and any(pid in pids for w in getattr(n, attr) for _, pid in w.pools)
+                and order.may_precede(n.id, c)]
+
+    def ref_of(node, name: str) -> str:
+        rest = name[len(node.path) + 1:] if node.path else name
+        return rest.split(".")[0].split("$")[0]
+
+    out: List[Inexact] = []
+    for cone in tree.cones:
+        # each consumer input: (kind, node, ref) -> (slots, pool ids, inferred)
+        inputs: Dict[tuple, list] = {}
+        for v in cone.vars:
+            if v.live_from is None or v.live_from not in pool_of:
+                continue
+            node = nodes[v.node]
+            if _hidden(node.path):
+                continue
+            key = ("state", v.node, ref_of(node, v.name))
+            ent = inputs.setdefault(key, [set(), set(), False])
+            ent[0].add(v.slot)
+            ent[1].add(pool_of[v.live_from])
+        for nid in cone.nodes:
+            node = nodes[nid]
+            if _hidden(node.path):
+                continue
+            for pk in node.picks:
+                inputs[("buffer", nid, pk.ref)] = [set(pk.slots), {p for _, p in pk.pools},
+                                                   bool(pk.infer_nodes)]
+        for (kind, nid, ref), (slots, pids, inferred) in inputs.items():
+            node = nodes[nid]
+            if kind == "state":
+                hid = (node.path + "." if node.path else "") + ref + "$infer"
+                inferred = any(nodes[m].path.startswith(hid) for m in cone.nodes)
+            prods = producers("state_writes" if kind == "state" else "buffer_writes", pids, nid)
+            if not prods:
+                continue
+            locs, count = [], 0
+            for c in cone.constraints:
+                if (c.cause or c.kind.value) in _NOT_LOOKAHEAD:
+                    continue
+                if not slots.intersection(_slots(c.constraint, [])):
+                    continue
+                count += 1
+                loc = _loc_of(c)
+                if loc[1] and loc not in locs:
+                    locs.append(loc)
+            if count:
+                out.append(Inexact(
+                    kind=kind, consumer=node.path, ref=ref,
+                    pool=", ".join(sorted({pools[p].name for p in pids})),
+                    producers=prods, locs=locs, count=count, inferred=inferred))
+    return out
+
+
 def cut_report(tree: ScActionTree, export: str = "") -> CutReport:
     """The cut report of one exported action's tree."""
     in_cone = {n for c in tree.cones for n in c.nodes}
@@ -174,7 +333,8 @@ def cut_report(tree: ScActionTree, export: str = "") -> CutReport:
         export=export or tree.root,
         n_nodes=len(tree.nodes),
         alone=[n.path for n in tree.nodes if n.id not in in_cone],
-        pieces=[piece_of(tree, c) for c in tree.cones])
+        pieces=[piece_of(tree, c) for c in tree.cones],
+        inexact=inexact_cuts(tree))
 
 
 def _where(loc) -> str:
@@ -221,4 +381,19 @@ def render(rep: CutReport, verbose: bool = False) -> List[str]:
     n_o1 = sum(1 for p in rep.pieces if p.scaling == "O(1)")
     if n_o1 and not verbose:
         out.append("  %d O(1) piece%s not shown" % (n_o1, "" if n_o1 == 1 else "s"))
+    for x in rep.inexact:
+        prods = ", ".join(_name(p) for p in x.producers[:4])
+        if len(x.producers) > 4:
+            prods += ", ... (%d)" % len(x.producers)
+        lead = _where(x.locs[0]) if x.locs else ""
+        out.append("  %sinexact cut: %s %s input %s.%s is chosen by %s (pool %s) "
+                   "without lookahead to %d constraint%s on it (LRM 13.4.9); "
+                   "when it fails %s"
+                   % (lead, "the" if x.kind == "state" else "unbound", x.kind,
+                      _name(x.consumer), x.ref, prods, x.pool, x.count,
+                      "" if x.count == 1 else "s",
+                      "them, bc tries to infer a producer that meets them" if x.inferred
+                      else "them, the run fails"))
+        for loc in x.locs[1:4]:
+            out.append("      also at %s" % _where(loc).rstrip(": "))
     return out

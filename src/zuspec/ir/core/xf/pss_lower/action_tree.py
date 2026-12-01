@@ -35,6 +35,7 @@ keeps the solve its coroutine already has.
 """
 from __future__ import annotations
 
+import bisect
 import dataclasses as dc
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -1198,7 +1199,22 @@ class TreeBuilder:
     def _owner_of(self, slot: int) -> Optional[int]:
         if slot in self._aux:
             return self._aux[slot]
-        for n in self.tree.nodes:
+        nodes = self.tree.nodes
+        idx = getattr(self, "_owner_idx", None)
+        if idx is None or idx[0] != len(nodes):
+            # Ranges ascending and apart (a node's own layout, its subtree's
+            # nodes after it): a bisect, not a scan per slot, which made a
+            # tree of N handles O(N^2) to lower. Otherwise, the scan.
+            order = sorted(nodes, key=lambda n: n.base)
+            apart = all(a.base + a.size <= b.base for a, b in zip(order, order[1:]))
+            idx = self._owner_idx = (len(nodes), apart, [n.base for n in order], order)
+        _, apart, bases, order = idx
+        if apart:
+            k = bisect.bisect_right(bases, slot) - 1
+            if k >= 0 and slot < order[k].base + order[k].size:
+                return order[k].id
+            return None
+        for n in nodes:
             if n.base <= slot < n.base + n.size:
                 return n.id
         return None
@@ -2174,6 +2190,9 @@ class TreeBuilder:
                       if is_ref(f) and f.kind == FieldKind.Input
                       and getattr(getattr(_rtype(f.datatype, self.layouts.types),
                                           "flow_kind", None), "name", None) == "BUFFER"}
+            # a flow object's own type constraints, which its producer's
+            # output holds too (the cut report tells them apart)
+            refs = {f.name for f in action_fields(lay.dt, self.layouts.types) if is_ref(f)}
             for prefix, fn in constraint_sites(type_constraints(lay.dt, self.layouts.types), lay.dt,
                                                self.layouts.types):
                 for st in getattr(fn, "body", []) or []:
@@ -2202,7 +2221,8 @@ class TreeBuilder:
                     # and those below its `with` blocks' (TYPE < ACTIVITY < WITH).
                     softs.extend(((-depth, 0, -len(prefix), seq), c) for c in cs
                                  if isinstance(c, ConstraintSoft))
-                    add(cs, ScopeConstraintKind.TYPE, node.id)
+                    add(cs, ScopeConstraintKind.TYPE, node.id,
+                        cause="object" if prefix and prefix[0] in refs else "")
             # A rand leaf holds only its type's values (an enum's members),
             # wherever it is solved.
             for i, leaf in enumerate(lay.own):
