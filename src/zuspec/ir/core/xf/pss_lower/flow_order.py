@@ -32,8 +32,9 @@ _CERTAIN = (ScopeKind.ACTIVITY, ScopeKind.SEQUENCE, ScopeKind.PARALLEL,
 
 
 def hidden(path: str) -> bool:
-    """An inferred node's path (``x.i$infer0``)."""
-    return "$infer" in path
+    """An inferred node's path (``x.i$infer0``, a state writer; ``x.i$shape0``,
+    a shape, G4d)."""
+    return "$infer" in path or "$shape" in path
 
 
 class FlowOrder:

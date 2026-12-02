@@ -174,6 +174,20 @@ def piece_of(tree: ScActionTree, cone: ScScopeProblem) -> Piece:
         loc = _loc_of(c)
         if loc[1] and loc not in m.locs:
             m.locs.append(loc)
+    # G4d: an input fed through shapes ties no constraint to its shape
+    # nodes; bc's arrangement solves the cone with every instance it grows
+    fed = [(nid, ns) for nid in cone.nodes for pk in tree.nodes[nid].picks
+           for _, ns in pk.infer_nodes]
+    fed += [(nid, ns) for (nid, _), by in (getattr(tree, "stream_shapes", None) or {}).items()
+            if nid in cone.nodes for _, ns in by]
+    for nid, ns in fed:
+        causes.add("inference")
+        m = merges.setdefault("inference", Merge(cause="inference", nodes=[], locs=[],
+                                                 count=0))
+        m.count += 1
+        for x in [nid] + list(ns):
+            if path[x] not in m.nodes:
+                m.nodes.append(path[x])
     # A repeated site: two nodes whose paths differ only in their indices.
     by_site: Dict[str, set] = {}
     for nid in cone.nodes:
@@ -271,7 +285,10 @@ def cut_report(tree: ScActionTree, export: str = "") -> CutReport:
         export=export or tree.root,
         n_nodes=len(tree.nodes),
         alone=[n.path for n in tree.nodes if n.id not in in_cone],
-        pieces=[piece_of(tree, c) for c in tree.cones],
+        # a shape node's own cone is its instances' solve, not a piece of
+        # the scenario (G4d: the consumer's piece names it)
+        pieces=[piece_of(tree, c) for c in tree.cones
+                if not all(_hidden(tree.nodes[n].path) for n in c.nodes)],
         inexact=inexact_cuts(tree))
 
 
@@ -300,8 +317,10 @@ def render(rep: CutReport, verbose: bool = False) -> List[str]:
         for m in p.merges:
             what, clause = CAUSE_TEXT.get(m.cause, (m.cause, "13.4.9"))
             # Hidden inferred nodes (``x.i$infer0``) are summarised: their
-            # count and how deep the tree of candidates goes.
-            shown = [x for x in m.nodes if "$infer" not in x]
+            # count and how deep the tree of candidates goes; shapes
+            # (``x.i$shape0``) by their count, grown at run time.
+            shown = [x for x in m.nodes if not _hidden(x)]
+            shapes = [x for x in m.nodes if "$shape" in x]
             hidden = [x for x in m.nodes if "$infer" in x]
             nodes = ", ".join(_name(x) for x in shown[:6])
             if len(shown) > 6:
@@ -311,6 +330,10 @@ def render(rep: CutReport, verbose: bool = False) -> List[str]:
                 nodes += "%s%d inferred candidate%s, %d deep" % (
                     " and " if shown else "", len(hidden),
                     "" if len(hidden) == 1 else "s", depth)
+            if shapes:
+                nodes += "%s%d inferable shape%s, at any depth" % (
+                    " and " if shown or hidden else "", len(shapes),
+                    "" if len(shapes) == 1 else "s")
             lead = _where(m.locs[0]) if m.locs else ""
             out.append("    %s%s ties %s (%d constraint%s; LRM %s)"
                        % (lead, what, nodes, m.count, "" if m.count == 1 else "s", clause))

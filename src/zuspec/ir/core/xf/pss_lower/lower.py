@@ -343,6 +343,8 @@ class PSSToScenarioPass:
         if module.comp_tree is not None:
             self._prune_selects(root)
         self._layouts = Layouts(type_map)
+        #: each action type's own solve problem (the shape table's input)
+        self._problems: Dict[str, Any] = {}
         self._coro_of: Dict[str, str] = {}
         for qname, dt in owned:
             owner, _, simple = qname.rpartition("::")
@@ -373,6 +375,7 @@ class PSSToScenarioPass:
                            if self._cur_layout is not None else None)
                 problem = collect_solve_problem(coro, dt, type_map, handles)
                 if problem is not None:
+                    self._problems[qname] = problem
                     idx = 0
                     if (coro.body and isinstance(coro.body[0], ScExecBlock)
                             and coro.body[0].kind == "pre_solve"):
@@ -428,14 +431,16 @@ class PSSToScenarioPass:
                                      if "::" not in n]
 
         # The action tree of each export (P1.2): its nodes, and the cones of
-        # constraints that tie them.
+        # constraints that tie them. The problems are kept, in memory, for a
+        # tree built later (bc's driver), whose inference needs its shapes.
+        module.shape_problems = self._problems
         for name in module.export_actions:
             coro = module.coroutines.get(name)
             if coro is not None and coro.action_type is not None:
                 module.trees[name] = build_tree(
                     self._layouts, name, coro.action_type,
                     comps=self._comps if module.comp_tree is not None else None,
-                    root_comp=root)
+                    root_comp=root, problems=self._problems)
                 module.trees[name].lookahead = self.lookahead
                 # an export the user named that cannot run is refused here
                 probs = module.trees[name].flow_problems

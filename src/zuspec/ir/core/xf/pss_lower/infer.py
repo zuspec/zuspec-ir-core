@@ -61,24 +61,15 @@ class InferCand:
     needs: Tuple[InferDemand, ...] = ()
 
 
-class InferPlanner:
-    """Inference candidates and limit errors for the model *icl* covers."""
+class FlowTypes:
+    """Type questions about the flow references of the model *icl* covers:
+    which producers fit an input. Shared by :class:`InferPlanner` and
+    ``shapes.ShapeTable``."""
 
     def __init__(self, icl: IclTable):
         self.icl = icl
         self.table = icl.table
         self.types = icl.types
-        self.problems: List[FlowProblem] = []
-        self._memo: Dict[Tuple[int, str, str], Tuple[InferCand, ...]] = {}
-        self._where: Dict[str, List[int]] = {}
-        for inst in sorted(self.table.insts):
-            for a in icl.actions_of(inst):
-                self._where.setdefault(a, []).append(inst)
-        for a in sorted(icl.traversed):
-            for inst in self._where.get(a, []):
-                self._sites(inst, a)
-
-    # -- helpers --------------------------------------------------------------
 
     def _type(self, x) -> Any:
         try:
@@ -122,6 +113,22 @@ class InferPlanner:
             if of is not None and self._fits(self._elem(of), want):
                 out.append(e)
         return out
+
+
+class InferPlanner(FlowTypes):
+    """Inference candidates and limit errors for the model *icl* covers."""
+
+    def __init__(self, icl: IclTable):
+        super().__init__(icl)
+        self.problems: List[FlowProblem] = []
+        self._memo: Dict[Tuple[int, str, str], Tuple[InferCand, ...]] = {}
+        self._where: Dict[str, List[int]] = {}
+        for inst in sorted(self.table.insts):
+            for a in icl.actions_of(inst):
+                self._where.setdefault(a, []).append(inst)
+        for a in sorted(icl.traversed):
+            for inst in self._where.get(a, []):
+                self._sites(inst, a)
 
     # -- candidate trees ------------------------------------------------------
 

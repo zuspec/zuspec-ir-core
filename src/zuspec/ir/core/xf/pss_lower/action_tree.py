@@ -66,6 +66,7 @@ from .layout import (action_fields, domain_expr, is_ref, leaf_domain, object_lay
 from .flow_checks import FlowChecks
 from .flow_order import NO_LOOKAHEAD_CAUSES, FlowOrder, hidden
 from .icl import IclTable
+from .shapes import BUFFER, STREAM, ShapeTable
 from .infer import MAX_DEPTH, MAX_SLOTS, InferPlanner
 from .pools import PoolTable
 
@@ -770,8 +771,12 @@ class TreeBuilder:
     """Builds the :class:`ScActionTree` of one exported action."""
 
     def __init__(self, layouts: Layouts, comps=None, root_comp: Optional[str] = None,
-                 claims=None):
+                 claims=None, problems: Optional[Dict[str, Any]] = None):
         self.layouts = layouts
+        #: each action type's own solve problem, for the shape table
+        #: (shapes.py), through which a buffer input or an unpartnered
+        #: stream is inferred (G4d); None: as if every type had none
+        self.problems = problems if problems is not None else {}
         #: ``comp_tree.CompLayouts``; None: every node runs in instance 0
         self.comps = comps
         self.root_comp = root_comp
@@ -1476,6 +1481,15 @@ class TreeBuilder:
         self._infer = InferPlanner(icl) if icl is not None else None
         tree.flow_problems = (FlowChecks(icl).problems + self._infer.problems
                               if icl is not None else [])
+        #: the shapes inference may add (G4a); in memory only, as
+        #: flow_problems
+        tree.shapes = ShapeTable(icl, self.problems) if icl is not None else None
+        #: the problems it was built from, for a rebuild of this tree
+        tree.shape_problems = self.problems
+        #: G4b: hidden node -> the shape it runs (``_shape_nodes``)
+        tree.shape_nodes = {}
+        #: G4c: (node, stream field) -> [(instance, [hidden node, ...])]
+        tree.stream_shapes = {}
         bound = set()
         #: each bind's two (node, reference) operands
         self._bind_pairs: List[tuple] = []
@@ -1505,8 +1519,7 @@ class TreeBuilder:
                 elif kind is not None and kind.name == "STATE":
                     self._state(node, f, leaves)
                 elif kind is not None and kind.name == "STREAM":
-                    if node.inferred_for is not None \
-                            and (node.id, f.name) not in self._stream_partner:
+                    if node.inferred_for is not None and node.id not in tree.shape_nodes:
                         raise UnsupportedConstructError(
                             "stream %r of %r, an action that may be inferred, "
                             "would need a partner of its own: not supported "
@@ -1530,31 +1543,29 @@ class TreeBuilder:
         self._flow_tail(outputs, flow_refs, bound)
 
     def _infer_nodes(self, bound, unpaired=()) -> List[ScActionNode]:
-        """M9a3: one hidden node per action that may be inferred to feed a
-        buffer input no ``bind`` connects, laid out past every slot so far
-        and traversed from the consumer by a site of its own. INFER
-        constraints make its output the input; bc turns them, and the node,
-        on only when no completed object fits. M9a4: an inferred node's own
-        buffer inputs get inferred nodes in turn, from the planner's
-        candidate tree (bounded by its limits). M9a5: a state input gets
-        one per writer of its pool, run when the pool's current object
-        cannot satisfy it (``state_infer``). M9a5c: an inferred writer that
-        reads the current object (a state input, or ``prev``) gets writers
-        of its own in turn: a state chain, which may repeat an action, at
-        most MAX_DEPTH deep and MAX_SLOTS nodes per read. M9a6: a stream
-        reference in *unpaired* gets one per possible partner
-        (``stream_infer``), whose reference INFER constraints make one
-        object with it; none possible is an error. Returns the new nodes,
-        their subtrees included."""
+        """The hidden nodes of inference, laid out past every slot so far,
+        each traversed from its consumer by a site of its own. A buffer
+        input no ``bind`` connects, and a stream reference in *unpaired*,
+        is fed through shapes (G4d, :meth:`_shape_nodes`): one node per
+        shape that may take part, run once per instance of an arrangement
+        bc solves when no completed object fits. M9a5: a state input gets
+        one node per writer of its pool, whose INFER constraints make its
+        output the input, run when the pool's current object cannot
+        satisfy it (``state_infer``). M9a5c: an inferred writer that reads
+        the current object (a state input, or ``prev``) gets writers of
+        its own in turn: a state chain, which may repeat an action, at most
+        MAX_DEPTH deep and MAX_SLOTS nodes per read; a writer's buffer
+        inputs are shapes. Returns the new nodes, their subtrees
+        included."""
         tree = self.tree
         #: (consumer, ref) -> [(instance, [inferred node, ...])], for _pick
         self._inferred: Dict[Tuple[int, str], List[Tuple[int, List[int]]]] = {}
         #: (inferred writer, its output, its layout, next writer, its output):
         #: INFER links to the next writer's ``prev``, made once it has one
         self._prev_infer_pending: List[tuple] = []
-        #: (inferred stream partner, its reference to the node it serves)
-        self._stream_partner: set = set()
-        stream_work = []
+        #: G4b: (consumer, instance, input field) fed through shapes; G4c:
+        #: or an unpaired stream partnered through them
+        shape_work = []
         for r in unpaired:
             node, f = r[0], r[1]
             cands = [(k, self._infer.stream_slots(k, node.type_qname, f.name))
@@ -1566,15 +1577,15 @@ class TreeBuilder:
                     "be inferred: no action of the component tree %s it "
                     "(18.2)" % (r[6], "inputs" if f.kind == FieldKind.Output
                                 else "outputs"), loc=_loc(f))
-            for k, c in cands:
-                stream_work.append((node, k, f, c, "stream", 0, None, None))
+            for k, _ in r[4]:
+                shape_work.append((node, k, f))
         if self._infer is None:
             return []
         n0 = len(tree.nodes)
         site_of = {st.target: st for st in tree.sites}
-        #: (consumer, instance, input field, candidates, state, chain depth,
-        #: chain budget, prev of output) still to lay out
-        work = stream_work
+        #: (consumer, instance, state input or output field, candidates,
+        #: chain depth, chain budget, prev of output) still to lay out
+        work = []
         for node in tree.nodes[:n0]:
             lay = self._lay[node.id]
             if node.id not in site_of:
@@ -1588,17 +1599,17 @@ class TreeBuilder:
                     # cannot satisfy the read
                     for k, _ in self._ref_pools(node, f):
                         work.append((node, k, f,
-                                     self._infer.state_slots(k, node.type_qname, f.name), True,
+                                     self._infer.state_slots(k, node.type_qname, f.name),
                                      0, [MAX_SLOTS], None))
                     continue
                 if kind is None or kind.name != "BUFFER":
                     continue
                 for k, _ in self._ref_pools(node, f):
-                    work.append((node, k, f, self._infer.slots(k, node.type_qname, f.name), False,
-                                 0, None, None))
+                    shape_work.append((node, k, f))
         while work:
-            node, k, f, cands, state, depth, budget, prev_of = work.pop(0)
-            stream, state = state == "stream", state is True
+            # M9a5: a state chain's writers (buffer inputs and streams are
+            # shapes, G4d)
+            node, k, f, cands, depth, budget, prev_of = work.pop(0)
             lay = self._lay[node.id]
             into = {leaf.name[len(f.name) + 1:]: node.base + i
                     for i, leaf in enumerate(lay.own) if leaf.path[0] == f.name}
@@ -1629,9 +1640,7 @@ class TreeBuilder:
                       for i, leaf in enumerate(play.own)
                       if leaf.path[0] == c.field
                       and leaf.name[len(c.field) + 1:] in into
-                      # bug 29: a non-rand leaf (a handle) is the producer's
-                      # exec's to set, after the solve; the pick copies it
-                      and (leaf.rand or stream or state or prev_of is not None)]
+                      ]
                 # M9b1c: a consumer whose instance is a choice runs in *k*
                 # when this producer (laid out relative to *k*) feeds it
                 cslot, coff = self._comp_of(node.id)
@@ -1639,8 +1648,6 @@ class TreeBuilder:
                     cs.append(ConstraintExpr(expr=E.ExprBin(
                         lhs=self._comp_expr(cslot, coff), op=E.BinOp.Eq,
                         rhs=E.ExprConstant(value=k))))
-                if stream:
-                    self._stream_partner.add((pid, c.field))
                 if prev_of is not None:
                     self._prev_infer_pending.append((pid, c.field, play, node.id, prev_of))
                 else:
@@ -1649,8 +1656,9 @@ class TreeBuilder:
                 nids.append(pid)
                 pf = {g.name: g for g in action_fields(play.dt, self.layouts.types)}
                 for d in c.needs:
-                    work.append((pn, c.inst, pf[d.field], d.cands, False, 0, None, None))
-                if state and depth + 1 < MAX_DEPTH:
+                    # its own buffer inputs are fed through shapes
+                    shape_work.append((pn, c.inst, pf[d.field]))
+                if depth + 1 < MAX_DEPTH:
                     # M9a5c: a writer reading the current object
                     for g in pf.values():
                         gk = getattr(resolve(g.datatype, self.layouts.types), "flow_kind", None)
@@ -1659,28 +1667,104 @@ class TreeBuilder:
                         if g.kind == FieldKind.Input:
                             work.append((pn, c.inst, g,
                                          self._infer.state_slots(c.inst, c.action, g.name),
-                                         True, depth + 1, budget, None))
+                                         depth + 1, budget, None))
                         elif g.kind == FieldKind.Output and self._reads_prev(
                                 play.dt, resolve(g.datatype, self.layouts.types)):
                             work.append((pn, c.inst, g,
                                          self._infer.state_slots(c.inst, c.action, g.name),
-                                         True, depth + 1, budget, g.name))
-            if nids and (state or stream):
-                lst = node.stream_infer if stream else node.state_infer
+                                         depth + 1, budget, g.name))
+            if nids:
+                lst = node.state_infer
                 by_ref = dict(lst)
                 if f.name not in by_ref:
                     lst.append((f.name, []))
                     by_ref[f.name] = lst[-1][1]
                 by_ref[f.name].append((k, nids))
-            elif nids:
-                prev = self._inferred.setdefault((node.id, f.name), [])
-                prev.append((k, nids))
+        for node, k, f in shape_work:
+            self._shape_nodes(node, k, f, site_of)
         for n in tree.nodes[n0:]:
             if len(n.comp) > 1:
                 n.comp_slot = tree.size
                 self._aux[n.comp_slot] = n.id
                 tree.size += 1
         return tree.nodes[n0:]
+
+    def _shape_nodes(self, node, k, f, site_of) -> None:
+        """G4b (dv-solve scenario-shapes design 5.2): buffer input *f* of
+        *node*, in instance *k*, is fed by an arrangement of shapes that bc
+        solves when no completed object fits. Each viable shape that may
+        take part (a candidate of the port, or of a shape's input in turn,
+        at any depth) gets ONE hidden node, which runs every instance of
+        it in the arrangement, one after another, its shape's values
+        pinned. No INFER constraint ties it to *node*: it solves alone.
+        Recorded as ``tree.shape_nodes`` (node -> shape key) and as the
+        pick's ``infer_nodes``.
+
+        G4c: *f* may be a stream of *node* that nothing in the activity
+        partners; its partners are then shapes too, recorded as
+        ``tree.stream_shapes[(node, f)]``. A shape's stream port is one
+        more demand, partnered by another shape (not its own: one node runs
+        one instance at a time, and a pair runs together). Stage A takes
+        shapes with at most one stream port, so a stream group is a pair."""
+        tree = self.tree
+        st = tree.shapes
+        me = st.of(k, node.type_qname)
+        port = me.port(f.name) if me is not None else None
+        if port is None:
+            return
+        reach, seen, todo, multi = [], set(), [port], []
+        while todo:
+            p = todo.pop(0)
+            for c in p.cands:
+                sh = st.of(c.inst, c.action)
+                if c.explicit or sh is None or not sh.viable or sh.key in seen:
+                    continue
+                if sum(q.kind == STREAM for q in sh.ports) > 1:
+                    if p is port:
+                        multi.append(sh.action)
+                    continue
+                seen.add(sh.key)
+                reach.append(sh)
+                todo.extend(q for q in sh.ports
+                            if q.kind == STREAM or q.kind == BUFFER and not q.output)
+        if multi and not any(c.explicit or (c.inst, c.action) in seen for c in port.cands):
+            # Stage A: a stream group is a pair (scenario-shapes 5.2c)
+            raise UnsupportedConstructError(
+                "%s %r of %r: only %s may be inferred for it, and an action "
+                "with more than one stream reference is not inferred yet" % (
+                    "stream" if port.kind == STREAM else "buffer input", f.name,
+                    node.type_qname, ", ".join(sorted(set(multi)))), loc=_loc(f))
+        nids = []
+        # numbered across the consumer's instances (one call per instance)
+        j0 = sum(len(n) for _, n in (tree.stream_shapes.get((node.id, f.name))
+                                     or self._inferred.get((node.id, f.name)) or ()))
+        for j, sh in enumerate(reach, j0):
+            play = self.layouts.get(sh.action)
+            pid = self._node(play, tree.size, "%s%s$shape%d" % (
+                (node.path + ".") if node.path else "", f.name, j),
+                node.id, None, None, _loc(f), comp=[sh.inst - k])
+            tree.size += play.size
+            tree.nodes[pid].inferred_for = (node.id, f.name, j)
+            site = ScTraversalSite(id=len(tree.sites), owner=node.id, target=pid,
+                                   scope=site_of[node.id].scope)
+            tree.sites.append(site)
+            site_of[pid] = site
+            self._needs_cone.add(pid)
+            tree.shape_nodes[pid] = sh.key
+            nids.append(pid)
+            # M9b1c: a consumer whose instance is a choice runs in *k* when
+            # this node (laid out relative to *k*) feeds it
+            cslot, coff = self._comp_of(node.id)
+            if cslot is not None:
+                self._flow_cons.append(([ConstraintExpr(expr=E.ExprBin(
+                    lhs=self._comp_expr(cslot, coff), op=E.BinOp.Eq,
+                    rhs=E.ExprConstant(value=k)))], ScopeConstraintKind.INFER, pid, None,
+                    "inference"))
+        if nids and port.kind == STREAM:
+            tree.stream_shapes.setdefault((node.id, f.name), []).append((k, nids))
+            self._needs_cone.add(node.id)       # its solve arranges
+        elif nids:
+            self._inferred.setdefault((node.id, f.name), []).append((k, nids))
 
     def _binds(self, node, bound) -> None:
         """*node*'s ``bind`` statements, as equalities; adds each bound
@@ -1809,6 +1893,12 @@ class TreeBuilder:
                 "output" if f.kind == FieldKind.Output else "input",
                 f.name, node.type_qname)
             scopes = site_of.get(node.id, [])
+            if len(scopes) > 1 and self.tree.shapes is not None \
+                    and (node.id, f.name) not in bound \
+                    and not any(self._starts_together(s) for s in scopes):
+                # G4c: no partner in the activity at any of its traversals,
+                # so each is partnered through shapes at its solve
+                scopes = scopes[:1]
             if len(scopes) != 1:
                 # M9a6 infers a partner for an action traversed once only
                 raise UnsupportedConstructError(
@@ -2048,10 +2138,8 @@ class TreeBuilder:
         by_name = {leaf.name[len(f.name) + 1:]: slot for slot, leaf in leaves}
         sel = self._new_aux(node.id)
         idx = len(node.picks)
-        infer = ([(k, self._infer.slots(k, node.type_qname, f.name)) for k, _ in pools]
-                 if self._infer is not None else [])
         node.picks.append(ScBufferPick(ref=f.name, slots=[by_name[n] for n in pool.leaves],
-                                       sel_slot=sel, pools=pids, infer=infer,
+                                       sel_slot=sel, pools=pids,
                                        infer_nodes=self._inferred.get((node.id, f.name), [])))
         for slot in by_name.values():
             self._pick_of[slot] = idx
@@ -2479,14 +2567,19 @@ class TreeBuilder:
 
 
 def build_tree(layouts: Layouts, root: str, qname: str, comps=None,
-               root_comp: Optional[str] = None, claims=None) -> ScActionTree:
+               root_comp: Optional[str] = None, claims=None,
+               problems: Optional[Dict[str, Any]] = None) -> ScActionTree:
     """The :class:`ScActionTree` of action *qname*, exported as *root*.
 
     *comps* (``comp_tree.CompLayouts``) and *root_comp*, the root component
     type, place each node in its component instances; without them every
     node runs in the root's. *claims* assigns executor claims
-    (:attr:`TreeBuilder.claims`)."""
-    return TreeBuilder(layouts, comps, root_comp, claims).build(root, qname)
+    (:attr:`TreeBuilder.claims`). *problems*, each action type's own solve
+    problem, gives the tree's shape table (``tree.shapes``) its templates;
+    a buffer input or an unpartnered stream is fed through it (G4d,
+    :meth:`TreeBuilder._shape_nodes`)."""
+    return TreeBuilder(layouts, comps, root_comp, claims,
+                       problems).build(root, qname)
 
 
 __all__ = ["Layouts", "TypeLayout", "TreeBuilder", "build_tree"]

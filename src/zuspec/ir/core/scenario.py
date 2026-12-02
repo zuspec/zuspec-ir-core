@@ -674,10 +674,6 @@ class ScActionNode(Base):
     #: pool's current object cannot satisfy it: ``(ref, [(instance, [node,
     #: ...])])``, inferred nodes in candidate order (infer.py ``state_slots``)
     state_infer: List[Tuple[str, List[Tuple[int, List[int]]]]] = dc.field(default_factory=list)
-    #: M9a6: per stream reference the activity pairs with nothing, the
-    #: partners bc may infer to start with this node: ``(ref, [(instance,
-    #: [node, ...])])`` (infer.py ``stream_slots``); bc runs exactly one
-    stream_infer: List[Tuple[str, List[Tuple[int, List[int]]]]] = dc.field(default_factory=list)
 
     def accept(self, v: 'Visitor') -> None:
         v.visitScActionNode(self)
@@ -695,11 +691,8 @@ class ScBufferPick(Base):
     slots: List[int] = dc.field(default_factory=list)
     sel_slot: int = dc.field()
     pools: List[Tuple[int, int]] = dc.field(default_factory=list)
-    #: ``(instance, candidates)``: the actions that may be inferred to feed
-    #: the input when the node runs in that instance (infer.py ``InferCand``)
-    infer: List[Tuple[int, Any]] = dc.field(default_factory=list)
-    #: M9a3: ``(instance, [node, ...])``: the inferred nodes (one per
-    #: inferred candidate of :attr:`infer`, in its order) bc may run first
+    #: ``(instance, [node, ...])``: the shape nodes (G4d) that may run
+    #: first to feed the input when the node runs in that instance
     infer_nodes: List[Tuple[int, List[int]]] = dc.field(default_factory=list)
 
     def accept(self, v: 'Visitor') -> None:

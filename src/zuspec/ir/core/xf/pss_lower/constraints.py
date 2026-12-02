@@ -71,6 +71,9 @@ def collect_solve_problem(coro: ScCoroutine, dt: DataTypeClass,
     constraints: List[C.Constraint] = []
     defaults: List[D.DefaultStmt] = []
     softs = []
+    #: constraints reading a component attribute: the cone's, and the
+    #: shape table's (``comp_constraints``), not this problem's
+    comp_cons: List[C.Constraint] = []
     for seq, (prefix, fn) in enumerate(constraint_sites(coro.pending_constraints, dt, types)):
         for st in getattr(fn, "body", []) or []:
             if D.is_default(st):
@@ -91,7 +94,12 @@ def collect_solve_problem(coro: ScCoroutine, dt: DataTypeClass,
             # attribute, belongs to the action tree's cone, and a node whose
             # type reads `comp.f` is always solved in one.
             for c in stmt_to_constraints(st, resolve, fn, prefix, soft=True):
-                if (handles and reads_handle(c, handles)) or reads_comp(c):
+                if handles and reads_handle(c, handles):
+                    continue
+                if reads_comp(c):
+                    # kept aside for the shape table (G4d), whose shapes
+                    # are per component instance
+                    comp_cons.append(c)
                     continue
                 if isinstance(c, C.ConstraintSoft):
                     # Shallower in the object, then later, wins (as for
@@ -150,8 +158,11 @@ def collect_solve_problem(coro: ScCoroutine, dt: DataTypeClass,
         vars_.append(ScSolveVar(name=leaf.name, var_id=len(vars_), slot=slot,
                                 width=dom.width, signed=dom.signed, input=True))
 
-    return ScSolveProblem(vars=vars_, constraints=constraints, writeback=writeback,
-                          input_arrays=arrays)
+    problem = ScSolveProblem(vars=vars_, constraints=constraints, writeback=writeback,
+                             input_arrays=arrays)
+    # in memory only (an image does not carry shapes: scenario-shapes G7)
+    problem.comp_constraints = comp_cons
+    return problem
 
 
 def list_elem_domain(leaf, types):
