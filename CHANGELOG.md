@@ -1,8 +1,17 @@
 # Changelog
 
-## Unreleased (Phase 0: results as IR)
+## 0.4.0 — results as IR; PSS lowering for flow, resources and the pssvm
 
-### Added
+### Added (PSS lowering and IR)
+- **Static elaboration of flow objects and resources** (`xf/pss_lower`): ICL tables (who produces and consumes into each pool), constraint cones, inference, flow checks and sample points, read by every target. Claim lifetime through buffers (carried-claim lists); INFER equates rand fields only; an explicit buffer bind hands over the producer's object.
+- **`pss_top` root references and executor handles** (pssvm step 8e): a path through `pss_top` is the root instance (`TypeExprRefRoot`); an executor handle dispatches over the executor instances of its type.
+- **Lowering details:** import arguments are evaluated in their exec scope; action `ref` fields; registers are `reg_sized_c`; register groups carry their `$handle` slot; anonymous register specializations are in the type map; inherited action fields are in layouts.
+- **`select`**: which branch scopes are one select's alternatives. **Override actions** are marked, and a base traversal dispatches to the override.
+- **IR:** `DataTypeFloat`, `ref`, `soft`/`dist` constraint statements, solve arrays, `run_start`/`run_end`; `StmtFork` (fork/join: all, any, none); `StmtTargetCode`, a target-template exec body's text with its expression parts (W9).
+- **Coverage IR:** a pure-data covergroup model.
+- **`xf.plan`:** seed-time ordering of schedule members (LRM 13.3.5).
+
+### Added (results as IR)
 - **Lowered transactor inputs** (fw-hdl xtor-shell-plan T1/T2/T4): `SyncXingRecord` (a lowered crossing: path, direction, item type, depth, port name per role), in the new `DataTypeComponent.sync_xings`; `ProcBlock.args` (a task block's formal arguments), and a task block's `body` now holds its code; `DataTypeComponent.task_blocks`, the task blocks the crossing lowering keeps apart from the RTL blocks; `ApiEndpoint.api_params` (a parameterized API's specialization) and `ApiEndpoint.api_scope` (the scope that declares the API), for the bridge (T4). All of it round-trips through the serializer.
 - **`Arg.direction`** (fw-hdl protocol-kit K5.2c): an argument's direction, a `SignalDirection`, or None.
 - **Anchors** (`anchor.py`, `docs/anchors.md`): stable, name-first identity for every type, member, statement and expression.
