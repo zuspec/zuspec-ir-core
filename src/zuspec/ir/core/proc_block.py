@@ -30,15 +30,19 @@ of an ``ExprInReset`` name the module's net, ``*_active_low`` its
 polarity, ``reset_async`` the style. A back end emits from those.
 
 A **task block** (``ProcKind.TASK``: ``run()`` and the code it calls) is
-simulation-only and never lowered to RTL; its ``clock``/``reset`` stay
-``None``. Its ``body`` and ``args`` are the task's code, for a back end
-that generates the class side of a lowered transactor (its bridge): a
-crossing call as in a step body, a blocking call (a crossing's
-``put``/``get``, a task called through an API port) in ``ExprAwait``, and
-a call through an API port or export as a call on the endpoint, named by
-its path from the component (``ExprHierarchical``; SV's
+simulation-only and not lowered to RTL (but see ``lower``); its
+``clock``/``reset`` stay ``None``. Its ``body`` and ``args`` are the
+task's code, for a back end that generates the class side of a lowered
+transactor (its bridge): a crossing call as in a step body, a blocking
+call (a crossing's ``put``/``get``, a task called through an API port) in
+``ExprAwait``, and a call through an API port or export as a call on the
+endpoint, named by its path from the component (``ExprHierarchical``; SV's
 ``i = p.get_if(); i.m(...)`` is ``p.m(...)``). A front end that cannot map
-a task's code leaves ``body`` empty.
+a task's code leaves ``body`` empty. A ``run()`` block with ``lower`` set
+is lowered after all: a front end sets it under its lowering option, once
+the code is within the lowered subset, and zuspec-synth's run lowering
+(``passes/run_lower``) replaces it with step and comb blocks of the same
+component (fw-hdl ``docs/design/run-lowering-plan.md``).
 ``reads`` and ``writes`` are the paths of the signals it touches (a front
 end fills ``reads`` for task blocks; it is optional for the others). Task
 code touches no signal (spec ``semantics/processes.md``, "Task code"): a
@@ -65,7 +69,7 @@ class ProcKind(enum.Enum):
     """The kind of a process block."""
     STEP = enum.auto()   # clocked: always_ff, writes registers
     COMB = enum.auto()   # combinational: always_comb, writes wires
-    TASK = enum.auto()   # task code (run()): simulation-only, never lowered
+    TASK = enum.auto()   # task code (run()): simulation-only, unless ``lower``
 
 
 @dc.dataclass(kw_only=True)
@@ -95,6 +99,9 @@ class ProcBlock(Base):
     # The API methods the block calls through ports (task code: run(), an
     # API task), with those of the component functions and tasks it calls.
     port_calls: List["PortCall"] = dc.field(default_factory=list)
+    # A task block to lower to RTL (``run()`` under a front end's lowering
+    # option; see the module).
+    lower: bool = dc.field(default=False)
 
 
 @dc.dataclass(kw_only=True)
@@ -118,6 +125,20 @@ class ApiImpl(Base):
     reads: List[List[PathElem]] = dc.field(default_factory=list)
     writes: List[List[PathElem]] = dc.field(default_factory=list)
     port_calls: List[PortCall] = dc.field(default_factory=list)
+
+
+@dc.dataclass(kw_only=True)
+class ProcConst(Base):
+    """A constant table the process blocks or their functions read by
+    name (``ExprRefParam``; ``DataTypeComponent.proc_consts``): an SV
+    package's unpacked-array ``localparam``. ``datatype`` is the element
+    type, ``left``/``right`` the bounds as declared (``[64]`` is 0 and 63),
+    ``values`` the elements from ``left`` to ``right``."""
+    name: str = dc.field()
+    datatype: DataType = dc.field()
+    left: int = dc.field(default=0)
+    right: int = dc.field(default=0)
+    values: List[int] = dc.field(default_factory=list)
 
 
 @dc.dataclass(kw_only=True)

@@ -233,6 +233,12 @@ class DataTypeComponent(DataTypeClass):
     # touch signals or call through ports (``proc_block.ApiImpl``): task
     # code when reached from task code through a port.
     api_impls:        List['ApiImpl'] = dc.field(default_factory=list)
+    # The functions the process blocks call that are not the class's own
+    # (an SV package's functions; ``Function``, by name), and the tables
+    # those blocks and functions read (``proc_block.ProcConst``). A back end
+    # declares both in the module.
+    proc_funcs:       List['Function'] = dc.field(default_factory=list)
+    proc_consts:      List['ProcConst'] = dc.field(default_factory=list)
 
 
 @dc.dataclass(kw_only=True)
