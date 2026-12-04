@@ -801,6 +801,10 @@ class ScopeConstraintKind(enum.Enum):
                            # state or buffer input is what its producer
                            # outputs; the owner is the reader, and the tie
                            # holds while it is not yet solved
+    IF_BLOCKED = "if_blocked"  # 3d2: the negation of a random ``if``'s branch
+                           # condition (its scope: the branch's): while its
+                           # owner is not yet solved, if the branch is blocked
+                           # (no chain can feed it), so the branch is not taken
 
 
 #: Instances per busy-mask variable (ScScopeVar.busy_word): 63, since the

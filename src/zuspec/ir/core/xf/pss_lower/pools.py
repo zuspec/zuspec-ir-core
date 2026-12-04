@@ -82,6 +82,7 @@ class PoolTable:
                 self._parent[i] = self._by_path[path.rsplit(".", 1)[0]
                                                 if "." in path else ""]
         self._memo: Dict[Tuple[int, str, str], Optional[PoolInst]] = {}
+        self._pools: Dict[int, List[PoolInst]] = {}
 
     # -- instances ----------------------------------------------------------
 
@@ -133,18 +134,21 @@ class PoolTable:
 
     def pools(self, inst: int) -> List[PoolInst]:
         """The pools component instance *inst* declares (bases' first)."""
+        if inst in self._pools:
+            return list(self._pools[inst])
         out = []
         for dt in self.comps.chain(self.insts[inst][0]):
             for p in getattr(dt, "pools", []) or []:
                 t = PoolInst(inst, p.name, p)
                 kind = getattr(self._pool_type(t), "flow_kind", None)
                 out.append(dc.replace(t, resource=kind == FlowKind.RESOURCE))
-        return out
+        self._pools[inst] = out
+        return list(out)
 
     def _pool(self, inst: int, path: List[str], loc) -> PoolInst:
         owner = self._under(inst, path[:-1])
-        found = [p for p in self.pools(owner)] if owner is not None else []
-        for p in found:
+        for p in (self._pools.get(owner) or self.pools(owner)
+                  if owner is not None else []):
             if p.name == path[-1]:
                 return p
         raise UnsupportedConstructError(

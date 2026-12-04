@@ -15,8 +15,9 @@ Each input port lists its CANDIDATES, from the one binding walk
 (``pools.py``) through the ICL tables: for a buffer or state input, the
 producers into its pool whose output type fits; for a stream, the partners
 on the other side. A candidate is explicit when the activity traverses its
-action, which then supplies the port as a traversal, not as a shape; a
-stream partner never is (each is a new node, as in the planner).
+action, which can then supply the port as a traversal; it may still be
+inferred as a shape for a consumer the traversal does not serve. A
+stream partner is never explicit (each is a new node, as in the planner).
 
 The static filter is a fixpoint over shapes, not over paths: a shape is
 VIABLE when every buffer input has an explicit candidate or a viable shape

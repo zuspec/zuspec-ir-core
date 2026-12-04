@@ -150,6 +150,8 @@ class _Constraint:
     scope: int
     names: Dict[str, str]
     consts: Dict[str, int] = dc.field(default_factory=dict)
+    #: 3d2: the if branch scope whose being blocked puts it in force
+    blocked: Optional[int] = None
 
 
 @dc.dataclass
@@ -340,6 +342,19 @@ class Layouts:
             rel += self.get(d.type_qname, loc=_loc(dt)).size
         lay.size = rel
         return lay
+
+
+def _calls(e) -> bool:
+    """Whether expression *e* holds a function call anywhere."""
+    if isinstance(e, E.ExprCall):
+        return True
+    if dc.is_dataclass(e):
+        for f in dc.fields(e):
+            v = getattr(e, f.name)
+            for x in (v if isinstance(v, list) else [v]):
+                if isinstance(x, E.Expr) and _calls(x):
+                    return True
+    return False
 
 
 def _select_lookahead(s) -> Optional[E.Expr]:
@@ -937,12 +952,20 @@ class _Walker:
                     self._names(chain), dict(consts)))
             return
         if isinstance(s, ActivityIfElse):
-            self.walk(s.if_body, prefix, chain,
-                      self._scope(ScopeKind.IF_THEN, scope, s, ("then",) + tuple(iters)),
-                      iters, consts)
-            self.walk(s.else_body, prefix, chain,
-                      self._scope(ScopeKind.IF_ELSE, scope, s, ("else",) + tuple(iters)),
-                      iters, consts)
+            then = self._scope(ScopeKind.IF_THEN, scope, s, ("then",) + tuple(iters))
+            self.walk(s.if_body, prefix, chain, then, iters, consts)
+            other = self._scope(ScopeKind.IF_ELSE, scope, s, ("else",) + tuple(iters))
+            self.walk(s.else_body, prefix, chain, other, iters, consts)
+            if not iters and not _calls(s.condition):
+                # 3d2: a branch no chain can feed is not taken when the
+                # condition is still free (IF_BLOCKED)
+                arms = [(E.ExprUnary(op=E.UnaryOp.Not, operand=s.condition), then)]
+                if s.else_body:
+                    arms.append((s.condition, other))
+                for e, br in arms:
+                    self.lay.constraints.append(_Constraint(
+                        ActivityConstraint(constraints=[e]), scope,
+                        self._names(chain), dict(consts), blocked=br))
             return
         if isinstance(s, ActivityMatch):
             for case in s.cases:
@@ -1955,7 +1978,22 @@ class TreeBuilder:
                             if (node.id, "%s[%d]" % (f.name, i)) not in bound]
                 for k, _ in self._ref_pools(node, f):
                     shape_work.extend((node, k, f, r) for r in refs)
-        while work:
+        while work or shape_work:
+            if not work:
+                # 3a: a shape node's own state inputs get writers too
+                node, k, f, ref = shape_work.pop(0)
+                for pid, inst in self._shape_nodes(node, k, f, site_of, ref):
+                    pn = tree.nodes[pid]
+                    play = self._lay[pid]
+                    for g in action_fields(play.dt, self.layouts.types):
+                        gk = getattr(resolve(g.datatype, self.layouts.types), "flow_kind", None)
+                        if is_ref(g) and gk is not None and gk.name == "STATE" \
+                                and g.kind == FieldKind.Input \
+                                and not isinstance(g.datatype, DataTypeArray):
+                            work.append((pn, inst, g,
+                                         self._infer.state_slots(inst, pn.type_qname, g.name),
+                                         0, [MAX_SLOTS], None))
+                continue
             # M9a5: a state chain's writers (buffer inputs and streams are
             # shapes, G4d)
             node, k, f, cands, depth, budget, prev_of = work.pop(0)
@@ -1964,8 +2002,6 @@ class TreeBuilder:
                     for i, leaf in enumerate(lay.own) if leaf.path[0] == f.name}
             nids = []
             for j, c in enumerate(cands):
-                if c.explicit:
-                    continue
                 if depth:
                     if budget[0] <= 0:
                         break
@@ -2030,8 +2066,6 @@ class TreeBuilder:
                     lst.append((f.name, []))
                     by_ref[f.name] = lst[-1][1]
                 by_ref[f.name].append((k, nids))
-        for node, k, f, ref in shape_work:
-            self._shape_nodes(node, k, f, site_of, ref)
         for n in tree.nodes[n0:]:
             if len(n.comp) > 1:
                 n.comp_slot = tree.size
@@ -2062,13 +2096,13 @@ class TreeBuilder:
         ref = ref or f.name
         port = me.port(ref) if me is not None else None
         if port is None:
-            return
+            return []
         reach, seen, todo, multi = [], set(), [port], []
         while todo:
             p = todo.pop(0)
             for c in p.cands:
                 sh = st.of(c.inst, c.action)
-                if c.explicit or sh is None or not sh.viable or sh.key in seen:
+                if sh is None or not sh.viable or sh.key in seen:
                     continue
                 if sum(q.kind == STREAM for q in sh.ports) > 1:
                     if p is port:
@@ -2117,6 +2151,7 @@ class TreeBuilder:
             self._needs_cone.add(node.id)       # its solve arranges
         elif nids:
             self._inferred.setdefault((node.id, ref), []).append((k, nids))
+        return [(pid, sh.inst) for pid, sh in zip(nids, reach)]
 
     def _binds(self, node, bound) -> None:
         """*node*'s ``bind`` statements, as equalities; adds each bound
@@ -2146,9 +2181,14 @@ class TreeBuilder:
             # input on to its child's; the compound's input is still
             # its context's to bind, pick or infer
             kinds = {r: getattr(self._ref_type(*r)[0], "kind", None) for r in refs}
+            inputs = all(k == FieldKind.Input for k in kinds.values())
+            # 4a: `bind k.i v.i` of two children's inputs makes them one
+            # object, which still needs a producer: the first node's input
+            # is left to pick or infer one, and the equality ties the other
+            first = min(refs) if inputs and node.id not in {r[0] for r in refs} \
+                else None
             bound.update(r for r in refs
-                         if not (r[0] == node.id
-                                 and all(k == FieldKind.Input for k in kinds.values())))
+                         if r != first and not (r[0] == node.id and inputs))
             self._bind_pairs.append(tuple(sorted(refs)))
             self._flow_cons.append((cs, ScopeConstraintKind.ACTIVITY, node.id,
                                     sbase + b.scope, "bind"))
@@ -2799,7 +2839,13 @@ class TreeBuilder:
                     cs = expr_to_constraints(subst_names(e, ac.consts), r, soft=True)
                     softs.extend(((1, -depth, 1, 0, seq), c) for c in cs
                                  if isinstance(c, ConstraintSoft))
-                    add(cs, ScopeConstraintKind.ACTIVITY, node.id, scope=sbase + ac.scope)
+                    if ac.blocked is None:
+                        add(cs, ScopeConstraintKind.ACTIVITY, node.id, scope=sbase + ac.scope)
+                    else:
+                        # a constant condition no solve can change: none
+                        add([c for c in cs if self._slots(c)],
+                            ScopeConstraintKind.IF_BLOCKED, node.id,
+                            scope=sbase + ac.blocked)
         # A default, or a disable, that another node wrote changes what this
         # node's own problem would solve: the node is solved in a cone.
         for d in defaults:
