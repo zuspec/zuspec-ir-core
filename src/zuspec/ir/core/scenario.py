@@ -398,6 +398,8 @@ class ScImportDecl(Base):
         struct_at: the positions (as for ``string_at``) whose declared
                    type is a plain-data struct, mapped to that type; a
                    backend passes such a value one field (leaf) at a time.
+        out_at:    the argument indices declared ``output`` or ``inout``
+                   (20.4.1 d/e), whose values the host hands back.
         qname:     the qualified name the front end resolved
                    (``dma_pkg::wait_done``), or ``None``; its scope is the
                    API the import belongs to (bc's API section).
@@ -411,6 +413,7 @@ class ScImportDecl(Base):
     ret_type: Optional[tuple] = dc.field(default=None)
     string_at: List = dc.field(default_factory=list)
     struct_at: Dict = dc.field(default_factory=dict)
+    out_at: List = dc.field(default_factory=list)
     qname: Optional[str] = dc.field(default=None)
     is_target: bool = dc.field(default=False)
     is_solve: bool = dc.field(default=False)
@@ -666,7 +669,12 @@ class ScActionNode(Base):
     #: B5: its buffer inputs bound to no output: each picks a completed
     #: object of its pool when the node is solved
     picks: List['ScBufferPick'] = dc.field(default_factory=list)
-    #: M9a3: a hidden node no activity traverses, inferred to feed buffer
+    #: 5b3: per output or claim reference whose object has covergroups,
+    #: ``(instance, pool path)`` for each component instance the node may
+    #: run in (``pss_top.b1_p``, LRM 18.7.1); for lowering only, not in the
+    #: image
+    cov_pools: Dict[str, List[Tuple[int, str]]] = dc.field(default_factory=dict)
+    #: M9a3:a hidden node no activity traverses, inferred to feed buffer
     #: input ``ref`` of node ``consumer``: ``(consumer, ref, candidate
     #: index)``; its constraints hold only while bc runs it. None: traversed
     inferred_for: Optional[Tuple[int, str, int]] = dc.field(default=None)
@@ -674,10 +682,6 @@ class ScActionNode(Base):
     #: pool's current object cannot satisfy it: ``(ref, [(instance, [node,
     #: ...])])``, inferred nodes in candidate order (infer.py ``state_slots``)
     state_infer: List[Tuple[str, List[Tuple[int, List[int]]]]] = dc.field(default_factory=list)
-    #: M9a6: per stream reference the activity pairs with nothing, the
-    #: partners bc may infer to start with this node: ``(ref, [(instance,
-    #: [node, ...])])`` (infer.py ``stream_slots``); bc runs exactly one
-    stream_infer: List[Tuple[str, List[Tuple[int, List[int]]]]] = dc.field(default_factory=list)
 
     def accept(self, v: 'Visitor') -> None:
         v.visitScActionNode(self)
@@ -695,11 +699,8 @@ class ScBufferPick(Base):
     slots: List[int] = dc.field(default_factory=list)
     sel_slot: int = dc.field()
     pools: List[Tuple[int, int]] = dc.field(default_factory=list)
-    #: ``(instance, candidates)``: the actions that may be inferred to feed
-    #: the input when the node runs in that instance (infer.py ``InferCand``)
-    infer: List[Tuple[int, Any]] = dc.field(default_factory=list)
-    #: M9a3: ``(instance, [node, ...])``: the inferred nodes (one per
-    #: inferred candidate of :attr:`infer`, in its order) bc may run first
+    #: ``(instance, [node, ...])``: the shape nodes (G4d) that may run
+    #: first to feed the input when the node runs in that instance
     infer_nodes: List[Tuple[int, List[int]]] = dc.field(default_factory=list)
 
     def accept(self, v: 'Visitor') -> None:
@@ -796,6 +797,10 @@ class ScopeConstraintKind(enum.Enum):
                            # (13.4.5, P1-D4): while the node exists
     INFER    = "infer"     # an inferred node's output is the input it feeds
                            # (M9a3): while bc runs the inferred node
+    FLOW     = "flow"      # a flow tie (pssc cut-points step 6): a reader's
+                           # state or buffer input is what its producer
+                           # outputs; the owner is the reader, and the tie
+                           # holds while it is not yet solved
 
 
 #: Instances per busy-mask variable (ScScopeVar.busy_word): 63, since the
@@ -873,6 +878,14 @@ class ScScopeConstraint(Base):
         owner:      The node whose type, activity or traversal declares it.
         scope:      ACTIVITY: the scope it is declared in.
         site:       WITH: the traversal it belongs to.
+        cause:      The construct that made it, for reports (the cut
+                    report): its kind's value, or one of ``domain``,
+                    ``default``, ``comp-choice``, ``comp-with``,
+                    ``comp-attr``, ``executor-claim``, ``inference``,
+                    ``bind``, ``stream``, ``pool``, ``state-initial``,
+                    ``state-input``, ``buffer-pick``, ``resource-claim``,
+                    ``resource-attr``, ``addr-claim``,
+                    ``addr-claim-permanent``. Never read when solving.
     """
     constraint: 'Constraint' = dc.field()
     nodes: List[int] = dc.field(default_factory=list)
@@ -880,6 +893,7 @@ class ScScopeConstraint(Base):
     owner: int = dc.field(default=0)
     scope: Optional[int] = dc.field(default=None)
     site: Optional[int] = dc.field(default=None)
+    cause: str = dc.field(default="", compare=False)
 
     def accept(self, v: 'Visitor') -> None:
         v.visitScScopeConstraint(self)

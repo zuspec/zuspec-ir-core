@@ -1,11 +1,12 @@
 """PSS → Scenario lowering pass implementation (Phase 1 slice)."""
 from __future__ import annotations
 
+import copy
 import dataclasses as dc
 import logging
 from typing import Any, Dict, List, Optional, Tuple
 
-from ...data_type import (DataTypeClass, DataTypeComponent, DataTypeFloat, DataTypeString,
+from ...data_type import (DataType, DataTypeClass, DataTypeComponent, DataTypeFloat, DataTypeString,
                           DataTypeList, DataTypeMap, DataTypeSet, DataTypeEntityRef)
 from ...expr_phase2 import ExprList
 from ...activity import (
@@ -19,17 +20,18 @@ from ...fields import FieldKind
 from ...scenario import (
     ScCoroutine, ScExecBlock, ScComponentInst, ScenarioModule, ScField,
     ScSeq, ScInvoke, ScLoop, ScIf, ScMatch, ScMatchCase, ScAtomic,
-    ScPar, ScSelect, ScSelectBranch, ScImport, ScImportDecl,
+    ScPar, ScSelect, ScSelectBranch, ScImport, ScImportDecl, ScJoin,
 )
-from ...stmt import Stmt, StmtExpr, StmtAssign, StmtSuper
+from ...stmt import Stmt, StmtExpr, StmtAssign, StmtIf, StmtSuper
 from ...expr import (Expr, ExprCall, ExprAttribute, ExprConstant, TypeExprRefSelf, TypeExprRefTraversed,
                      ExprRefUnresolved, ExprNull)
 from ..validate import ScenarioValidator, UnsupportedConstructError
 from .constraints import (LIFECYCLE_FUNCS, collect_solve_problem,
                           is_pending_constraint, type_constraints)
 from .layout import (action_fields, object_layout, struct_chain, prefix_self, subst_names,
-                     chain_renames, rename_members, is_struct)
-from .action_tree import Layouts, build_tree, plan_of_schedule, scheduling_constraints
+                     chain_renames, rename_members, is_struct, resolve, struct_fields)
+from .action_tree import (Layouts, build_tree, plan_of_schedule, scheduling_constraints,
+                          live_target, traversed_names)
 from .comp_tree import CompLayouts, build_comp_tree
 from .flow_checks import FlowChecks
 from .icl import IclTable
@@ -53,6 +55,100 @@ LOWERED_EXEC_KINDS = {
 #: with the block's location, rather than dropped. Any other kind outside
 #: its body's row of LOWERED_EXEC_KINDS is refused too.
 REFUSED_EXEC_KINDS: Dict[str, str] = {}
+
+
+def exec_stmts(dt, kind: str, types, _ren=None) -> Optional[List]:
+    """The statements exec block *kind* of action *dt* runs (LRM 17.1):
+    its own block, else the nearest base's; each top-level ``super;`` in
+    it replaced by the base's block, expanded the same way. None if no
+    type in the chain declares one. A base's statements read a field
+    a derived type shadows, and ``super.f``, by the slot's name in *dt*
+    (``layout.chain_renames``)."""
+    if _ren is None:
+        try:
+            chain = struct_chain(dt, types)
+        except UnsupportedConstructError:
+            chain = [dt]
+        _ren = {id(t): r for t, r in zip(chain, chain_renames(chain))}
+    seen: List[Any] = []
+    while dt is not None:
+        if any(t is dt for t in seen):
+            raise UnsupportedConstructError(
+                "action %r inherits from itself" % getattr(dt, "name", "?"),
+                loc=getattr(dt, "loc", None))
+        seen.append(dt)
+        sup = getattr(dt, "super", None)
+        base = (types.get(getattr(sup, "ref_name", None))
+                if sup is not None else None)
+        fn = next((f for f in getattr(dt, "functions", []) or []
+                   if getattr(f, "name", None) == kind), None)
+        if fn is None:
+            dt = base
+            continue
+        out: List = []
+        for st in fn.body:
+            if isinstance(st, StmtSuper):
+                if base is not None:
+                    out.extend(exec_stmts(base, kind, types, _ren) or [])
+            else:
+                if _holds_super(st):
+                    raise UnsupportedConstructError(
+                        "`super;` inside a statement of exec %s: only a "
+                        "top-level `super;` is supported" % kind,
+                        loc=getattr(st, "loc", None))
+                out.append(rename_members(st, *_ren.get(id(dt), ({}, {}))))
+        return out
+    return None
+
+
+def solve_exec_stmts(dt, kind: str, types, base) -> Optional[List]:
+    """Exec block *kind* (``pre_solve``/``post_solve``) of the struct (or
+    flow object) of type *dt* at *base*, then of its struct fields', top-down
+    in field order (LRM 16.4.12 e), each rebased onto its place and in a
+    scope of its own. None if no type in it declares one."""
+    dt = resolve(dt, types)
+    out: List = []
+    found = False
+    stmts = exec_stmts(dt, kind, types)
+    fields = struct_fields(dt, types)
+    if stmts is not None:
+        found = True
+        if stmts:
+            names = {g.name for g in fields}
+            out.append(StmtIf(test=ExprConstant(value=1),
+                              body=[_rebase_self(st, base, names) for st in stmts]))
+    for g in fields:
+        if is_struct(g.datatype, types):
+            sub = solve_exec_stmts(g.datatype, kind, types,
+                                   ExprAttribute(value=base, attr=g.name))
+            if sub is not None:
+                found = True
+                out.extend(sub)
+    return out if found else None
+
+
+def _rebase_self(x: Any, base, names) -> Any:
+    """*x* (a statement, expression, or list of them) of a struct's exec
+    block, with ``self.<n>`` for each field *n* in *names* made the field of
+    the struct at *base*. A ``self.f(...)`` call stays:
+    the front end spells a package function so too."""
+    if (isinstance(x, ExprAttribute) and isinstance(x.value, TypeExprRefSelf)
+            and x.attr in names):
+        return dc.replace(x, value=base)
+    if isinstance(x, (list, tuple)):
+        new = [_rebase_self(y, base, names) for y in x]
+        return type(x)(new) if isinstance(x, tuple) else new
+    if dc.is_dataclass(x) and not isinstance(x, (type, DataType)):
+        repl = {}
+        for f in dc.fields(x):
+            if not f.init:
+                continue
+            val = getattr(x, f.name)
+            new = _rebase_self(val, base, names)
+            if new is not val:
+                repl[f.name] = new
+        return dc.replace(x, **repl) if repl else x
+    return x
 
 
 def _holds_super(node) -> bool:
@@ -209,6 +305,81 @@ def _is_action(dt: Any) -> bool:
             and not getattr(dt, "is_abstract", False))
 
 
+
+def _expand_select_replicates(x) -> None:
+    """``replicate`` directly in a ``select`` is one branch per copy (LRM
+    12.5.1 d, 11.4.4): each copy of its body, its index variable fixed,
+    with the replicate's guard and weight. Directly in a ``parallel`` or
+    ``schedule`` it is likewise one branch per copy (LRM 11.5.1 c), a body
+    of several statements being one sequential branch. Done in place on the
+    activity, before the action tree and the lowering read it, so both see
+    the same branches; idempotent."""
+    if isinstance(x, list):
+        for y in x:
+            _expand_select_replicates(y)
+        return
+    if not (dc.is_dataclass(x) and type(x).__module__ == ActivitySelect.__module__):
+        return
+    if isinstance(x, ActivitySelect):
+        branches = []
+        for b in x.branches:
+            if len(b.body) == 1 and isinstance(b.body[0], ActivityReplicate):
+                # a copy may itself be a lone replicate: expand it too
+                tmp = ActivitySelect(branches=[
+                    dc.replace(b, body=list(body))
+                    for body in _replicate_copies(b.body[0], "select")])
+                _expand_select_replicates(tmp)
+                branches.extend(tmp.branches)
+            else:
+                branches.append(b)
+        x.branches = branches
+    elif isinstance(x, (ActivityParallel, ActivitySchedule)):
+        kind = "parallel" if isinstance(x, ActivityParallel) else "schedule"
+        # a copy may itself be a lone replicate: expand until none is left
+        while any(isinstance(st, ActivityReplicate) for st in x.stmts):
+            stmts = []
+            for st in x.stmts:
+                if not isinstance(st, ActivityReplicate):
+                    stmts.append(st)
+                    continue
+                for body in _replicate_copies(st, kind):
+                    stmts.append(body[0] if len(body) == 1 else
+                                 ActivitySequenceBlock(stmts=body).copy_loc(st))
+            x.stmts = stmts
+    for f in dc.fields(x):
+        _expand_select_replicates(getattr(x, f.name))
+
+
+def _replicate_copies(r, kind: str) -> list:
+    """The bodies of replicate *r*, directly inside a *kind*, one per copy."""
+    loc = r.getLoc() if hasattr(r, "getLoc") else None
+    if r.label is None and getattr(r, "stmt_label", None) is not None:
+        raise UnsupportedConstructError(
+            "a label on a replicate (%s:) directly inside %s needs an "
+            "iteration label (%s: replicate (N) R[]: ...): its copies become "
+            "the %s's own branches" % (r.stmt_label, kind, r.stmt_label, kind),
+            loc=loc)
+    count = r.count
+    if not (isinstance(count, ExprConstant) and isinstance(count.value, int)):
+        raise UnsupportedConstructError(
+            "replicate directly inside %s expands into one branch per "
+            "copy, so its count must be a constant" % kind, loc=loc)
+    out = []
+    for i in range(count.value):
+        # each copy its own statements: the action tree keys sites by them
+        body = copy.deepcopy(r.body)
+        if r.index_var:
+            body = subst_names(body, {r.index_var: i})
+        if r.label is not None:
+            # copy i is the named sub-activity `R[i]` (`L.R[i]`), so the
+            # action tree exports `R[i].h` from it (11.5.1 e)
+            name = "%s[%d]" % (r.label, i)
+            if getattr(r, "stmt_label", None) is not None:
+                name = "%s.%s" % (r.stmt_label, name)
+            body = [ActivitySequenceBlock(stmts=list(body), label=name).copy_loc(r)]
+        out.append(list(body))
+    return out
+
 class PSSToScenarioPass:
     """Lower a Layer-0 PSS-semantic ``Context`` to a Layer-1
     :class:`~...scenario.ScenarioModule`.
@@ -283,6 +454,10 @@ class PSSToScenarioPass:
                 name=f.name, fn_id=fn_id, blocking=blocking,
                 arg_types=arg_types, ret_type=ret_type, string_at=string_at,
                 struct_at=struct_at,
+                out_at=[i for i, a in enumerate(getattr(args, "args", [])
+                                                if args is not None else [])
+                        if a.arg in ((getattr(f, "metadata", None) or {})
+                                     .get("param_dirs") or {})],
                 qname=(getattr(f, "metadata", None) or {}).get("qualified_name"),
                 is_target=bool(getattr(f, "is_target", False)),
                 is_solve=bool(getattr(f, "is_solve", False)),
@@ -340,9 +515,13 @@ class PSSToScenarioPass:
         # root component: the root's actions by simple name (``T``), any
         # other component's qualified (``sub_c::S``) -- unique, and a model
         # of the root's actions alone keeps its names (O5).
+        for dt in type_map.values():
+            _expand_select_replicates(getattr(dt, "activity_ir", None))
         if module.comp_tree is not None:
             self._prune_selects(root)
         self._layouts = Layouts(type_map)
+        #: each action type's own solve problem (the shape table's input)
+        self._problems: Dict[str, Any] = {}
         self._coro_of: Dict[str, str] = {}
         for qname, dt in owned:
             owner, _, simple = qname.rpartition("::")
@@ -369,10 +548,14 @@ class PSSToScenarioPass:
                 # dangling (the lifecycle becomes solve → body/activity).
                 # A constraint through a sub-action handle belongs to the
                 # action tree's cone (P1.2), which solves it with lookahead.
-                handles = (set(self._cur_layout.fields)
+                # So does one through a named sub-activity (`L.a.x`, 11.8.3):
+                # its path's head is the label.
+                handles = ({k.split(".")[0].partition("[")[0]
+                            for k in self._cur_layout.fields}
                            if self._cur_layout is not None else None)
                 problem = collect_solve_problem(coro, dt, type_map, handles)
                 if problem is not None:
+                    self._problems[qname] = problem
                     idx = 0
                     if (coro.body and isinstance(coro.body[0], ScExecBlock)
                             and coro.body[0].kind == "pre_solve"):
@@ -428,14 +611,16 @@ class PSSToScenarioPass:
                                      if "::" not in n]
 
         # The action tree of each export (P1.2): its nodes, and the cones of
-        # constraints that tie them.
+        # constraints that tie them. The problems are kept, in memory, for a
+        # tree built later (bc's driver), whose inference needs its shapes.
+        module.shape_problems = self._problems
         for name in module.export_actions:
             coro = module.coroutines.get(name)
             if coro is not None and coro.action_type is not None:
                 module.trees[name] = build_tree(
                     self._layouts, name, coro.action_type,
                     comps=self._comps if module.comp_tree is not None else None,
-                    root_comp=root)
+                    root_comp=root, problems=self._problems)
                 module.trees[name].lookahead = self.lookahead
                 # an export the user named that cannot run is refused here
                 probs = module.trees[name].flow_problems
@@ -570,56 +755,40 @@ class PSSToScenarioPass:
             # Split the exec body at blocking-import calls (each becomes a
             # ScImport suspend point between straight-line ScExecBlocks).
             body_ops = self._lower_exec_stmts(body, "body")
-        pre = self._exec_stmts(dt, "pre_solve")
+        pre = self._solve_exec_stmts(dt, "pre_solve")
         if pre is not None:
             pre_block = ScExecBlock(kind="pre_solve", stmts=pre)
-        post = self._exec_stmts(dt, "post_solve")
+        post = self._solve_exec_stmts(dt, "post_solve")
         if post is not None:
             post_block = ScExecBlock(kind="post_solve", stmts=post)
         return pre_block, post_block, body_ops, pending
 
-    def _exec_stmts(self, dt, kind: str, _ren=None) -> Optional[List]:
-        """The statements exec block *kind* of action *dt* runs (LRM 17.1):
-        its own block, else the nearest base's; each top-level ``super;`` in
-        it replaced by the base's block, expanded the same way. None if no
-        type in the chain declares one. A base's statements read a field
-        a derived type shadows, and ``super.f``, by the slot's name in *dt*
-        (``layout.chain_renames``)."""
-        if _ren is None:
-            try:
-                chain = struct_chain(dt, self._type_map)
-            except UnsupportedConstructError:
-                chain = [dt]
-            _ren = {id(t): r for t, r in zip(chain, chain_renames(chain))}
-        seen: List[Any] = []
-        while dt is not None:
-            if any(t is dt for t in seen):
-                raise UnsupportedConstructError(
-                    "action %r inherits from itself" % getattr(dt, "name", "?"),
-                    loc=getattr(dt, "loc", None))
-            seen.append(dt)
-            sup = getattr(dt, "super", None)
-            base = (self._type_map.get(getattr(sup, "ref_name", None))
-                    if sup is not None else None)
-            fn = next((f for f in getattr(dt, "functions", []) or []
-                       if getattr(f, "name", None) == kind), None)
-            if fn is None:
-                dt = base
-                continue
-            out: List = []
-            for st in fn.body:
-                if isinstance(st, StmtSuper):
-                    if base is not None:
-                        out.extend(self._exec_stmts(base, kind, _ren) or [])
-                else:
-                    if _holds_super(st):
-                        raise UnsupportedConstructError(
-                            "`super;` inside a statement of exec %s: only a "
-                            "top-level `super;` is supported" % kind,
-                            loc=getattr(st, "loc", None))
-                    out.append(rename_members(st, *_ren.get(id(dt), ({}, {}))))
-            return out
-        return None
+    def _solve_exec_stmts(self, dt, kind: str) -> Optional[List]:
+        """Exec block *kind* (``pre_solve``/``post_solve``) of action *dt*,
+        then the same block of each struct attribute and each flow object
+        the action outputs, top-down in field order: a nested struct's after
+        its container's (LRM 16.4.12 a, c, e). A flow object the action
+        inputs runs its blocks with its producer; a claimed resource's are
+        refused (``constraints._struct_sites``). Each attribute's statements
+        are rebased onto its path, in a scope of their own. None if no block
+        is declared."""
+        types = self._type_map
+        own = self._exec_stmts(dt, kind)
+        out: List = list(own or [])
+        found = own is not None
+        for f in action_fields(dt, types):
+            if is_struct(f.datatype, types) or getattr(f, "kind", None) == FieldKind.Output:
+                stmts = solve_exec_stmts(
+                    f.datatype, kind, types,
+                    ExprAttribute(value=TypeExprRefSelf(), attr=f.name))
+                if stmts is not None:
+                    found = True
+                    out.extend(stmts)
+        return out if found else None
+
+    def _exec_stmts(self, dt, kind: str) -> Optional[List]:
+        """``exec_stmts`` of *dt* in this module's types."""
+        return exec_stmts(dt, kind, self._type_map)
 
     @staticmethod
     def _lifecycle(pre_block, post_block, main: List) -> List:
@@ -728,16 +897,6 @@ class PSSToScenarioPass:
             "traversal of %s does not name a lowered action" % what,
             loc=s.getLoc())
 
-    @staticmethod
-    def _check_no_replicate_branches(s, kind: str) -> None:
-        """`replicate` directly in a parallel/schedule expands into that many
-        BRANCHES (LRM 11.5.1); a loop would be one branch."""
-        for st in s.stmts:
-            if isinstance(st, ActivityReplicate):
-                raise UnsupportedConstructError(
-                    "replicate directly inside %s expands into branches; "
-                    "that is P1" % kind, loc=st.getLoc())
-
     def _join_branches(self, s) -> List[int]:
         """For ``join_branch(L1, ...)``: the indices, among the branches
         :meth:`_lower_stmts` keeps, of the top-level branches those labels
@@ -780,7 +939,9 @@ class PSSToScenarioPass:
         act = getattr(self._cur_action, "activity_ir", None)
         cons = scheduling_constraints([act] if act is not None else [])
         try:
-            members, plan, used = plan_of_schedule(s, cons, self._type_map)
+            members, plan, used = plan_of_schedule(
+                s, cons, self._type_map,
+                traversed_names([act] if act is not None else []))
         except CycleError as e:
             raise UnsupportedConstructError(
                 "schedule members %s exchange buffers in a cycle, or a sequence "
@@ -854,7 +1015,7 @@ class PSSToScenarioPass:
         try:
             for i in range(s.count.value):
                 self._iters = saved + (i,)
-                body = self._lower_stmts(s.body)
+                body = self._seq_body(s.body)
                 if s.index_var:
                     body = subst_names(body, {s.index_var: i})
                 iterations.append(ScSeq(body=body, scope=self._scope(s)).copy_loc(s))
@@ -913,14 +1074,30 @@ class PSSToScenarioPass:
         # The activity's top-level block is the ACTIVITY scope (local 0); the
         # node's entry, not a statement, opens it.
         self._sched_used = set()
-        out = self._lower_stmts(act.stmts if isinstance(act, ActivitySequenceBlock)
-                                else [act])
+        out = self._seq_body(act.stmts if isinstance(act, ActivitySequenceBlock)
+                             else [act])
+        traversed = traversed_names([act])
         for c in scheduling_constraints([act]):
-            if id(c) not in self._sched_used:
+            # A constraint with at most one target ever traversed holds
+            # vacuously (LRM 16.2 d).
+            live = [t for t in c.targets if live_target(t, traversed)]
+            if id(c) not in self._sched_used and len(live) > 1:
                 raise UnsupportedConstructError(
                     "scheduling constraint relates statements that are not members "
-                    "of one schedule; v0 supports only that (LRM 16.2)",
+                    "of one schedule; relating members of different blocks needs "
+                    "their activities to synchronize with each other: not "
+                    "supported (LRM 16.2)",
                     loc=c.getLoc())
+        return out
+
+    def _seq_body(self, stmts) -> List:
+        """A sequential block's statements as ops. The scope of a branch a
+        fine-grained `parallel`/`schedule` does not join ends at the
+        containing sequential block, labeled or not (11.3.6): such a block
+        ends with a join of every branch still running."""
+        out = self._lower_stmts(stmts)
+        if _unjoined(out):
+            out.append(ScJoin())
         return out
 
     def _lower_stmts(self, stmts) -> List:
@@ -983,7 +1160,7 @@ class PSSToScenarioPass:
 
     def _lower_activity_stmt(self, s):
         if isinstance(s, ActivitySequenceBlock):
-            return ScSeq(body=self._lower_stmts(s.stmts),
+            return ScSeq(body=self._seq_body(s.stmts),
                          scope=self._scope(s)).copy_loc(s)
 
         if isinstance(s, (ActivityAnonTraversal, ActivityTraversal)):
@@ -1024,7 +1201,7 @@ class PSSToScenarioPass:
         if isinstance(s, ActivityDoWhile):
             # `repeat {...} while (c);`: the body runs before the first test.
             return ScLoop(kind="dowhile", cond=s.condition,
-                          body=self._lower_stmts(s.body),
+                          body=self._seq_body(s.body),
                           scope=self._scope(s)).copy_loc(s)
 
         if isinstance(s, ActivityReplicate):
@@ -1034,18 +1211,18 @@ class PSSToScenarioPass:
             if s.label is not None:
                 return self._unroll_replicate(s)
             return ScLoop(kind="repeat", count=s.count, index_var=s.index_var,
-                          body=self._lower_stmts(s.body),
+                          body=self._seq_body(s.body),
                           scope=self._scope(s)).copy_loc(s)
 
         if isinstance(s, ActivityRepeat):
             return ScLoop(kind="repeat", count=s.count, index_var=s.index_var,
-                          body=self._lower_stmts(s.body),
+                          body=self._seq_body(s.body),
                           scope=self._scope(s)).copy_loc(s)
 
         if isinstance(s, ActivityForeach):
             return ScLoop(kind="foreach", iter_var=s.iterator,
                           collection=s.collection, index_var=s.index_var,
-                          body=self._lower_stmts(s.body),
+                          body=self._seq_body(s.body),
                           scope=self._scope(s)).copy_loc(s)
 
         if isinstance(s, ActivityIfElse):
@@ -1067,7 +1244,6 @@ class PSSToScenarioPass:
                             scope=self._scope(s)).copy_loc(s)
 
         if isinstance(s, ActivityParallel):
-            self._check_no_replicate_branches(s, "parallel")
             return ScPar(branches=self._lower_stmts(s.stmts),
                          join_spec=s.join_spec, join_branches=self._join_branches(s),
                          scope=self._scope(s)).copy_loc(s)
@@ -1076,7 +1252,6 @@ class PSSToScenarioPass:
             # With members that do not interact, running them all in
             # parallel is one legal schedule (LRM 11.3.5); members that
             # interact run as planned (xf/plan).
-            self._check_no_replicate_branches(s, "schedule")
             members, plan = self._schedule_plan(s)
             if plan.interacts:
                 return self._lower_planned(s, members, plan)
@@ -1100,3 +1275,28 @@ class PSSToScenarioPass:
         raise UnsupportedConstructError(
             "unsupported activity construct %s" % type(s).__name__,
             loc=getattr(s, "loc", None))
+
+
+def _unjoined(stmts) -> bool:
+    """True if *stmts* (one sequential block's ops) start a branch that no
+    join waits for: a fine-grained `parallel`/`schedule`, here or in an
+    `if`/`match`/`select` arm or `atomic` block of this block. A nested block
+    or loop body ends with its own join."""
+    for s in stmts:
+        if isinstance(s, ScPar):
+            js = s.join_spec
+            if js is not None and js.kind != JoinKind.ALL:
+                return True
+        elif isinstance(s, ScIf):
+            if _unjoined(s.then_body) or _unjoined(s.else_body or []):
+                return True
+        elif isinstance(s, ScMatch):
+            if any(_unjoined(c.body) for c in s.cases):
+                return True
+        elif isinstance(s, ScSelect):
+            if any(_unjoined(b.body) for b in s.branches):
+                return True
+        elif isinstance(s, ScAtomic):
+            if _unjoined(s.body):
+                return True
+    return False

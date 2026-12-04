@@ -219,10 +219,19 @@ def rename_members(x: Any, self_names: Dict[str, str],
 
 
 def struct_functions(dt: Any, types: Types) -> List[Any]:
-    """The functions (constraint and exec blocks) of struct *dt*, bases' first."""
+    """The functions (constraint and exec blocks) of struct *dt*, bases' first.
+
+    A named constraint block replaces a base's of the same name (13.1.3), as
+    ``constraints.type_constraints`` does for actions; exec blocks and
+    unnamed constraints add up."""
+    from .constraints import is_pending_constraint
     out = []
     for t in struct_chain(dt, types):
-        out.extend(getattr(t, "functions", []) or [])
+        for f in getattr(t, "functions", []) or []:
+            name = getattr(f, "name", None)
+            if name and is_pending_constraint(f):
+                out[:] = [g for g in out if getattr(g, "name", None) != name]
+            out.append(f)
     return out
 
 

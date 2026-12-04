@@ -129,11 +129,23 @@ class FlowChecks:
     def _refs(self, inst: int, a: str) -> None:
         demand: Dict[PoolInst, Tuple[int, Any]] = {}
         for f in self.icl.ref_fields(a):
+            loc = getattr(f, "loc", None) or getattr(self.types[a], "loc", None)
+            kind = self._flow_kind(f)
+            n = self._elem(f)[1]
+            if kind == "STATE" and n > 1:
+                # 9.3.4: each element needs a pool of its own (4k2c)
+                pools = [self.table.pool_of(inst, a, f, elem=k) for k in range(n)]
+                shared = next((p for i, p in enumerate(pools)
+                               if p is not None and p in pools[:i]), None)
+                if shared is not None:
+                    self._add(STATE_ARRAY, "state reference array %r of %r: two "
+                              "elements are bound to pool %s, which holds one state "
+                              "object at a time (13.4)" % (f.name, _simple(a),
+                                                           self._pool_name(shared)), loc)
+                continue
             pool = self.table.pool_of(inst, a, f)
             if pool is None:
                 continue
-            loc = getattr(f, "loc", None) or getattr(self.types[a], "loc", None)
-            kind = self._flow_kind(f)
             if f.kind in (FieldKind.Lock, FieldKind.Share):
                 n, _ = demand.get(pool, (0, loc))
                 demand[pool] = (n + self._elem(f)[1], loc)
@@ -147,10 +159,6 @@ class FlowChecks:
                                   f.name, _simple(a),
                                   "outputs into" if f.kind == FieldKind.Input
                                   else "inputs from", self._pool_name(pool)), loc)
-            elif kind == "STATE" and self._elem(f)[1] > 1:
-                self._add(STATE_ARRAY, "state reference array %r of %r: every element "
-                          "is bound to pool %s, which holds one state object at a "
-                          "time (13.4)" % (f.name, _simple(a), self._pool_name(pool)), loc)
         for pool, (n, loc) in demand.items():
             if pool.size is not None and n > pool.size:
                 self._add(CLAIMS, "%r claims %d instances of resource pool %s, which "

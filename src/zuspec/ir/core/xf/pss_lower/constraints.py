@@ -21,7 +21,8 @@ pass does two things a solver backend needs:
 ``foreach`` over a fixed-size array is unrolled, one copy of its body per
 element; ``solve...before`` is deferred and reported, not silently dropped. A top-level ``soft``/``dist`` (``StmtSoft``/
 ``StmtDist``) becomes ``ConstraintSoft``/``ConstraintDist``; one under a
-condition is refused, by the statement's line. ``default`` and ``default
+condition is lifted out as ``soft (!c || e)`` (4e); a ``dist`` there is
+refused, by the statement's line. ``default`` and ``default
 disable`` are resolved over the whole object first (``defaults.py``).
 """
 from __future__ import annotations
@@ -33,13 +34,37 @@ from typing import Dict, List, Optional
 from ... import constraint as C
 from ... import expr as E
 from ... import stmt as S
-from ...data_type import DataTypeClass, DataTypeEnum, DataTypeInt, DataTypeList, DataTypeRef
+from ...data_type import (DataTypeClass, DataTypeEnum, DataTypeInt, DataTypeList, DataTypeRef,
+                          DataTypeSet,
+                          DataTypeString)
+from ...fields import FieldKind
 from ...scenario import ScCoroutine, ScSolveArray, ScSolveProblem, ScSolveVar
 from ..validate import UnsupportedConstructError
+from ...expr_phase2 import ExprList
 from . import defaults as D
 from .layout import (action_fields, chain_renames, domain_expr, is_ref, is_struct, leaf_domain,
                      object_layout, rename_members, resolve, struct_chain, struct_fields,
                      struct_functions)
+
+
+#: ranks below this are a flow input's softs (a producer's soft outranks them)
+_INPUT_SOFT_SPAN = 256
+
+
+def _slots_read(c) -> set:
+    """The object slots constraint *c* reads."""
+    out = set()
+
+    def walk(x):
+        if isinstance(x, E.ExprRefField):
+            out.add(x.index)
+        elif dc.is_dataclass(x) and not isinstance(x, type):
+            for f in dc.fields(x):
+                v = getattr(x, f.name)
+                for y in (v if isinstance(v, list) else [v]):
+                    walk(y)
+    walk(c)
+    return out
 
 
 def collect_solve_problem(coro: ScCoroutine, dt: DataTypeClass,
@@ -67,10 +92,19 @@ def collect_solve_problem(coro: ScCoroutine, dt: DataTypeClass,
     # dotted leaf path -> object slot, for reference resolution.
     slots = {leaf.name: i for i, leaf in enumerate(leaves)}
     resolve = slot_resolver(slots)
+    # A flow input's object: its producer's softs outrank the consumer's
+    # (CS.45), in this problem and in one composed with the producer's.
+    in_slots = {i for f in action_fields(dt, types)
+                if is_ref(f) and f.kind == FieldKind.Input
+                for i, leaf in enumerate(leaves)
+                if leaf.name == f.name or leaf.name.startswith(f.name + ".")}
 
     constraints: List[C.Constraint] = []
     defaults: List[D.DefaultStmt] = []
     softs = []
+    #: constraints reading a component attribute: the cone's, and the
+    #: shape table's (``comp_constraints``), not this problem's
+    comp_cons: List[C.Constraint] = []
     for seq, (prefix, fn) in enumerate(constraint_sites(coro.pending_constraints, dt, types)):
         for st in getattr(fn, "body", []) or []:
             if D.is_default(st):
@@ -91,15 +125,22 @@ def collect_solve_problem(coro: ScCoroutine, dt: DataTypeClass,
             # attribute, belongs to the action tree's cone, and a node whose
             # type reads `comp.f` is always solved in one.
             for c in stmt_to_constraints(st, resolve, fn, prefix, soft=True):
-                if (handles and reads_handle(c, handles)) or reads_comp(c):
+                if handles and reads_handle(c, handles):
+                    continue
+                if reads_comp(c):
+                    # kept aside for the shape table (G4d), whose shapes
+                    # are per component instance
+                    comp_cons.append(c)
                     continue
                 if isinstance(c, C.ConstraintSoft):
                     # Shallower in the object, then later, wins (as for
                     # defaults); ranks are numbered once all are seen.
-                    softs.append(((-len(prefix), seq, len(softs)), c))
+                    low = bool(in_slots.intersection(_slots_read(c)))
+                    softs.append(((not low, -len(prefix), seq, len(softs)), c))
                 constraints.append(c)
-    for rank, (_, c) in enumerate(sorted(softs, key=lambda kc: kc[0])):
-        c.rank = rank
+    for rank, (k, c) in enumerate(sorted(softs, key=lambda kc: kc[0])):
+        # an input's softs below _INPUT_SOFT_SPAN, every other above it
+        c.rank = rank + (_INPUT_SOFT_SPAN if k[0] else 0)
     constraints.extend(c for _, c in D.equalities(defaults))
 
     if not rand_leaves and not constraints:
@@ -124,6 +165,14 @@ def collect_solve_problem(coro: ScCoroutine, dt: DataTypeClass,
                 "inline field domain on %r is not supported in iteration 1"
                 % leaf.name, loc=getattr(f, "loc", None),
                 remedy="express the range as a named constraint for now")
+        dt = resolve(leaf.datatype, types) if isinstance(leaf.datatype, DataTypeRef) \
+            else leaf.datatype
+        if isinstance(dt, DataTypeString):
+            # 7.1: a string is randomizable, but the solver has integers only
+            raise UnsupportedConstructError(
+                "rand string %r is not solved on bc" % leaf.name,
+                loc=getattr(f, "loc", None),
+                remedy="assign it in pre_solve or post_solve instead")
         dom = leaf_domain(leaf, types)
         vars_.append(ScSolveVar(name=leaf.name, var_id=vid, slot=slot,
                                 width=dom.width, signed=dom.signed))
@@ -150,17 +199,22 @@ def collect_solve_problem(coro: ScCoroutine, dt: DataTypeClass,
         vars_.append(ScSolveVar(name=leaf.name, var_id=len(vars_), slot=slot,
                                 width=dom.width, signed=dom.signed, input=True))
 
-    return ScSolveProblem(vars=vars_, constraints=constraints, writeback=writeback,
-                          input_arrays=arrays)
+    problem = ScSolveProblem(vars=vars_, constraints=constraints, writeback=writeback,
+                             input_arrays=arrays)
+    # in memory only (an image does not carry shapes: scenario-shapes G7)
+    problem.comp_constraints = comp_cons
+    return problem
 
 
 def list_elem_domain(leaf, types):
     """The solver domain of the elements of list *leaf*, or None when the
     leaf is not a list. A list a constraint reads is an input array of the
-    solve (``x in l``, ``l.size()``), so its elements must be integers."""
+    solve (``x in l``, ``l.size()``), so its elements must be integers. A
+    set is read the same way, its elements in insertion order (an activity
+    ``foreach (e : s)`` reads ``s[i]`` by position, 11.4.3)."""
     dt = resolve(leaf.datatype, types) if isinstance(leaf.datatype, DataTypeRef) \
         else leaf.datatype
-    if not isinstance(dt, DataTypeList):
+    if not isinstance(dt, (DataTypeList, DataTypeSet)):
         return None
     elem = dt.element_type
     if isinstance(elem, DataTypeRef):
@@ -248,29 +302,35 @@ def constraint_sites(pending, dt, types):
     attribute's type's, at that attribute's path, recursively -- and each
     flow-object reference's or claim's type's, at the reference.
 
-    A struct's ``pre_solve``/``post_solve`` would run when the attribute is
-    solved (LRM 8.3.2); nothing runs them yet, so they are refused rather
-    than skipped.
+    A struct's or flow object's ``pre_solve``/``post_solve`` runs with its
+    action's (``lower.py`` ``_struct_solve_execs``); a resource object's is
+    refused rather than skipped.
     """
     for fn in pending:
         yield (), fn
     yield from _struct_sites(action_fields(dt, types), types, ())
 
 
-def _struct_sites(fields, types, prefix):
+def _struct_sites(fields, types, prefix, claim=None):
     for f in fields:
         # A flow-object reference or a claim holds its object in the
         # action, so the object's type's constraints are in force on it.
         if not (is_struct(f.datatype, types) or (not prefix and is_ref(f))):
             continue
         path = prefix + (f.name,)
+        held = (f if not prefix and f.kind in (FieldKind.Lock, FieldKind.Share)
+                else claim)
         for fn in struct_functions(f.datatype, types):
             name = getattr(fn, "name", None)
             meta = getattr(fn, "metadata", None) or {}
             if name in ("pre_solve", "post_solve"):
+                if held is None:
+                    continue
+                # A pool's object is shared by every action claiming it; its
+                # blocks would run before all of theirs (16.4.12 d).
                 raise UnsupportedConstructError(
-                    "exec %s of struct %r (attribute %r) is not supported yet"
-                    % (name, getattr(resolve(f.datatype, types), "name", "?"),
+                    "exec %s of resource %r (claim %r) is not supported yet"
+                    % (name, getattr(resolve(held.datatype, types), "name", "?"),
                        ".".join(path)), loc=getattr(fn, "loc", None))
             if meta.get("_is_generic_constraint"):
                 continue
@@ -280,7 +340,7 @@ def _struct_sites(fields, types, prefix):
                     % (name, getattr(resolve(f.datatype, types), "name", "?"),
                        ".".join(path)), loc=getattr(fn, "loc", None))
             yield path, fn
-        yield from _struct_sites(struct_fields(f.datatype, types), types, path)
+        yield from _struct_sites(struct_fields(f.datatype, types), types, path, held)
 
 
 # --------------------------------------------------------------------------- #
@@ -355,21 +415,46 @@ def _stmt_to_constraints(stmt, resolve, fn, prefix=(), soft=False) -> List[C.Con
     D.check_unconditioned(stmt, fn)
 
     if isinstance(stmt, S.StmtIf):
-        then_body: List[C.Constraint] = []
-        for s in (stmt.body or []):
-            then_body.extend(stmt_to_constraints(s, resolve, fn, prefix))
-        else_body: List[C.Constraint] = []
-        for s in (stmt.orelse or []):
-            else_body.extend(stmt_to_constraints(s, resolve, fn, prefix))
-        return [C.ConstraintIfElse(cond=res(stmt.test),
-                                   then_body=then_body, else_body=else_body)]
+        # A soft under the condition is lifted out as `soft (c -> e)`
+        # (`soft (!c -> e)` for the else), ranked with the block's other
+        # softs in statement order (LRM 13.1.12).
+        cond = res(stmt.test)
+        then_body = _lift_softs(stmt.body, resolve, fn, prefix, soft)
+        else_body = _lift_softs(stmt.orelse, resolve, fn, prefix, soft)
+        lifted = ([_guard_soft(cond, c) for c in then_body if isinstance(c, C.ConstraintSoft)]
+                  + [_guard_soft(E.ExprUnary(op=E.UnaryOp.Not, operand=cond), c)
+                     for c in else_body if isinstance(c, C.ConstraintSoft)])
+        then_body = [c for c in then_body if not isinstance(c, C.ConstraintSoft)]
+        else_body = [c for c in else_body if not isinstance(c, C.ConstraintSoft)]
+        out = []
+        if then_body or else_body or not lifted:
+            out.append(C.ConstraintIfElse(cond=cond, then_body=then_body,
+                                          else_body=else_body))
+        return out + lifted
 
     if isinstance(stmt, S.StmtUnique):
         if stmt.items:
-            items = []
+            loc = getattr(stmt, "loc", None)
+            items = []                              # (guard or None, item)
             for x in stmt.items:
-                items.extend(_unique_elements(x, resolve, prefix) or [res(x)])
-            return [C.ConstraintUnique(items=items)]
+                g = _slice_guarded(x, resolve, prefix, loc)
+                if g is None:
+                    elems = _unique_elements(x, resolve, prefix, loc)
+                    g = [(None, y) for y in (elems if elems is not None else [res(x)])]
+                items.extend(g)
+            if all(g is None for g, _ in items):
+                return [C.ConstraintUnique(items=[y for _, y in items])]
+            # A slice with random bounds (CS.26): each pair of items differs
+            # when both are in their slices.
+            out = []
+            for i, (ga, a) in enumerate(items):
+                for gb, b in items[i + 1:]:
+                    ne = C.ConstraintExpr(expr=E.ExprBin(lhs=a, op=E.BinOp.NotEq, rhs=b))
+                    gs = [g for g in (ga, gb) if g is not None]
+                    out.append(ne if not gs else C.ConstraintIfElse(
+                        cond=gs[0] if len(gs) == 1 else E.ExprBool(op=E.BoolOp.And, values=gs),
+                        then_body=[ne]))
+            return out
         items = []
         for v in stmt.vars:
             slot = resolve("self", prefix + (v,))
@@ -397,7 +482,7 @@ def _stmt_to_constraints(stmt, resolve, fn, prefix=(), soft=False) -> List[C.Con
         refuse_soft_dist(stmt, fn)
 
     if isinstance(stmt, S.StmtForeach):
-        return foreach_to_constraints(stmt, resolve, fn, prefix)
+        return foreach_to_constraints(stmt, resolve, fn, prefix, soft)
 
     raise UnsupportedConstructError(
         "constraint %r holds an unsupported statement %s"
@@ -405,10 +490,36 @@ def _stmt_to_constraints(stmt, resolve, fn, prefix=(), soft=False) -> List[C.Con
         loc=getattr(stmt, "loc", None))
 
 
-def _unique_elements(e, resolve, prefix):
+def _unique_elements(e, resolve, prefix, loc=None, what="unique"):
     """The element slots of a fixed-size array of scalars that a ``unique``
     operand names (``unique {arr}``: every element distinct, F6.2c), in index
-    order, or None if *e* is not such an array."""
+    order, or None if *e* is not such an array.
+
+    A slice ``arr[lo..hi]`` with constant bounds names elements lo to hi of
+    such an array (3.1, 8.5.9); none if lo > hi (an empty slice). Random
+    bounds are :func:`_slice_guarded`'s; here they are refused, as is a slice
+    of anything else: it is never one item."""
+    if isinstance(e, E.ExprSubscript) and isinstance(e.slice, E.ExprSlice) \
+            and not e.slice.is_bit_slice:
+        loc = getattr(e, "loc", None) or getattr(e.slice, "loc", None) or loc
+        elems = _unique_elements(e.value, resolve, prefix)
+        if elems is None:
+            raise UnsupportedConstructError(
+                "%s over a slice of something other than a fixed-size "
+                "array of scalars is not supported" % what, loc=loc)
+        lo = 0 if e.slice.lower is None else const_int(e.slice.lower)
+        hi = len(elems) - 1 if e.slice.upper is None else const_int(e.slice.upper)
+        if lo is None or hi is None:
+            raise UnsupportedConstructError(
+                "%s over a slice with non-constant bounds is not supported"
+                % what, loc=loc)
+        if lo > hi:
+            return []                            # empty: names no element
+        if lo < 0 or hi >= len(elems):
+            raise UnsupportedConstructError(
+                "%s over slice [%d..%d] of a %d-element array: the slice "
+                "is out of bounds" % (what, lo, hi, len(elems)), loc=loc)
+        return elems[lo:hi + 1]
     rp = ref_path(e)
     leaves = getattr(resolve, "leaves", None)
     if rp is None or leaves is None:
@@ -425,7 +536,39 @@ def _unique_elements(e, resolve, prefix):
             for _, s in sorted(elems, key=lambda ns: int(ns[0]))]
 
 
-def foreach_to_constraints(stmt, resolve, fn, prefix=()) -> List[C.Constraint]:
+def _slice_guarded(e, resolve, prefix, loc=None, what="unique"):
+    """A slice ``arr[lo..hi]`` of a fixed-size array of scalars with a
+    non-constant bound (CS.26, EX-CON.7), as ``(guard, element)`` per element
+    of the array: *guard* holds when the element's index is in ``lo..hi``
+    (None when it always is). None if *e* is not such a slice."""
+    if not (isinstance(e, E.ExprSubscript) and isinstance(e.slice, E.ExprSlice)
+            and not e.slice.is_bit_slice):
+        return None
+    sl = e.slice
+    if all(b is None or const_int(b) is not None for b in (sl.lower, sl.upper)):
+        return None
+    loc = getattr(e, "loc", None) or getattr(sl, "loc", None) or loc
+    elems = _unique_elements(e.value, resolve, prefix)
+    if elems is None:
+        raise UnsupportedConstructError(
+            "%s over a slice of something other than a fixed-size "
+            "array of scalars is not supported" % what, loc=loc)
+    bounds = []
+    for b, op in ((sl.lower, E.BinOp.LtE), (sl.upper, E.BinOp.GtE)):
+        if b is not None and const_int(b) is None:
+            bounds.append((resolve_refs(b, resolve, prefix), op))
+    out = []
+    for k, y in enumerate(elems):
+        lo, hi = const_int(sl.lower) if sl.lower is not None else 0, \
+            const_int(sl.upper) if sl.upper is not None else len(elems) - 1
+        if (lo is not None and k < lo) or (hi is not None and k > hi):
+            continue                             # a constant bound excludes it
+        gs = [E.ExprBin(lhs=b, op=op, rhs=E.ExprConstant(value=k)) for b, op in bounds]
+        out.append((gs[0] if len(gs) == 1 else E.ExprBool(op=E.BoolOp.And, values=gs), y))
+    return out
+
+
+def foreach_to_constraints(stmt, resolve, fn, prefix=(), soft=False) -> List[C.Constraint]:
     """``foreach (v : a[i]) { body }`` over a fixed-size array, unrolled: the
     body once per element, ``i`` the element's index and ``v`` the element
     (``a[k]``), so each copy names scalar slots and the solver needs no
@@ -470,7 +613,11 @@ def foreach_to_constraints(stmt, resolve, fn, prefix=()) -> List[C.Constraint]:
         if ix is not None:
             binds[ix] = E.ExprConstant(value=k)
         for s in prune_ifs(bind_locals(stmt.body or [], binds)):
-            out.extend(stmt_to_constraints(s, resolve, fn, prefix))
+            # A soft in the body is one soft per element, the later element
+            # ranked higher (LRM 13.1.12); a dist is still refused.
+            if isinstance(s, S.StmtDist):
+                refuse_soft_dist(s, fn)
+            out.extend(stmt_to_constraints(s, resolve, fn, prefix, soft))
     return out
 
 
@@ -541,6 +688,26 @@ def bind_locals(x, binds):
     return x
 
 
+def _lift_softs(stmts, resolve, fn, prefix, soft) -> List[C.Constraint]:
+    """The constraints of an ``if`` branch *stmts*. With *soft*, a ``soft``
+    in it (at any depth of ``if``/unrolled ``foreach``) comes back as a
+    ``ConstraintSoft`` for the caller to guard; a ``dist`` is still refused."""
+    out: List[C.Constraint] = []
+    for s in (stmts or []):
+        if isinstance(s, S.StmtDist):
+            refuse_soft_dist(s, fn)
+        out.extend(stmt_to_constraints(s, resolve, fn, prefix, soft))
+    return out
+
+
+def _guard_soft(cond, c):
+    """``soft e`` under *cond* as ``soft (!cond || e)``, keeping its location."""
+    g = C.ConstraintSoft(expr=E.ExprBool(op=E.BoolOp.Or, values=[
+        E.ExprUnary(op=E.UnaryOp.Not, operand=cond), c.expr]))
+    g.loc = getattr(c, "loc", None)
+    return g
+
+
 def refuse_soft_dist(stmt, fn) -> None:
     """Refuse a ``soft`` or ``dist`` statement, by its line."""
     kind = "soft" if isinstance(stmt, S.StmtSoft) else "dist"
@@ -586,12 +753,36 @@ def expr_to_constraints(e, resolve, prefix=(), soft=False) -> List[C.Constraint]
             and e.func.name == "unique" and len(e.args) >= 2):
         return [C.ConstraintUnique(
             items=[resolve_refs(x, resolve, prefix) for x in e.args])]
+    # `foreach (v : a[i]) { ... }` there: ExprCall(foreach, [a, body...],
+    # keywords target / index), unrolled like a type-level one (4d).
+    if (isinstance(e, E.ExprCall) and isinstance(e.func, E.ExprRefUnresolved)
+            and e.func.name == "foreach" and e.args):
+        kw = {k.arg: k.value for k in e.keywords}
+        st = S.StmtForeach(target=kw.get("target"), iter=e.args[0],
+                           index_var=kw.get("index"),
+                           body=[_as_stmt(b) for b in e.args[1:]])
+        st.loc = getattr(e, "loc", None)
+        return foreach_to_constraints(st, resolve, None, prefix, soft)
     # `a -> b` is carried as ExprCall(implies, [cond, body]) by ast2ir.
     if _is_implies_call(e):
         return [C.ConstraintImplies(
             antecedent=resolve_refs(e.args[0], resolve, prefix),
             body=[C.ConstraintExpr(expr=resolve_refs(e.args[1], resolve, prefix))])]
     return [C.ConstraintExpr(expr=resolve_refs(e, resolve, prefix))]
+
+
+def _as_stmt(e):
+    """A ``with`` constraint expression as a statement: ``c -> b`` as an
+    ``if``, so an unrolled ``foreach`` drops a copy whose condition folds
+    false (``i > 0 -> a[i - 1] < v`` at ``i == 0``)."""
+    if _is_implies_call(e):
+        st = S.StmtIf(test=e.args[0], body=[_as_stmt(e.args[1])])
+    elif _is_call(e, "soft", 1):
+        st = S.StmtSoft(expr=e.args[0])
+    else:
+        st = S.StmtExpr(expr=e)
+    st.loc = getattr(e, "loc", None)
+    return st
 
 
 def _is_implies_call(e) -> bool:
@@ -710,6 +901,9 @@ def _aggregate_compare(e, resolve, prefix):
     if not (isinstance(e, E.ExprBin) and e.op in (E.BinOp.Eq, E.BinOp.NotEq)):
         return None
     leaves = getattr(resolve, "leaves", None)
+    lit = _literal_compare(e, resolve, prefix)
+    if lit is not None:
+        return lit
     lp, rp = ref_path(e.lhs), ref_path(e.rhs)
     if leaves is None or lp is None or rp is None:
         return None
@@ -719,7 +913,11 @@ def _aggregate_compare(e, resolve, prefix):
             path = prefix + path
         if resolve(root, path) is not None:
             return None                          # a scalar
-        sides.append(leaves(root, path) or [])
+        got = leaves(root, path)
+        if not got and index_path(path) != path:
+            # 4k3: an element of a flow-object array (`a.x[1]`)
+            got = leaves(root, index_path(path))
+        sides.append(got or [])
     if not sides[0] or not sides[1]:
         return None
     lhs, rhs = dict(sides[0]), dict(sides[1])
@@ -729,9 +927,80 @@ def _aggregate_compare(e, resolve, prefix):
             % ("==" if e.op is E.BinOp.Eq else "!=", ".".join(lp[1]), ".".join(rp[1])),
             loc=getattr(e, "loc", None))
 
+    tie = getattr(resolve, "tie", None)
+    if tie is not None and e.op is E.BinOp.Eq:
+        tie([lhs[n] for n in sorted(lhs)], [rhs[n] for n in sorted(lhs)])
+
     def ref(slot):
         return E.ExprRefField(base=E.TypeExprRefSelf(), index=slot)
     terms = [E.ExprBin(lhs=ref(lhs[n]), op=e.op, rhs=ref(rhs[n])) for n in sorted(lhs)]
+    if len(terms) == 1:
+        return terms[0]
+    return E.ExprBool(op=E.BoolOp.And if e.op is E.BinOp.Eq else E.BoolOp.Or,
+                      values=terms)
+
+
+def _literal_leaves(lit, out, base=""):
+    """``{leaf name: value expr}`` of a struct literal, nested literals
+    flattened to dotted names (the form ``leaves`` gives)."""
+    for f in lit.fields:
+        name = base + f.name
+        if isinstance(f.value, E.ExprStructLiteral):
+            _literal_leaves(f.value, out, name + ".")
+        else:
+            out[name] = f.value
+    return out
+
+
+def _literal_compare(e, resolve, prefix):
+    """``s == {.a = 2}`` (``!=``; either side): the literal is typed by the
+    struct attribute on the other side (8.4.3), and compared leaf by leaf.
+    A leaf the literal does not name is not constrained, unless it gives a
+    ``default``. None if *e* is not such a comparison."""
+    if isinstance(e.rhs, E.ExprStructLiteral):
+        ref, lit = e.lhs, e.rhs
+    elif isinstance(e.lhs, E.ExprStructLiteral):
+        ref, lit = e.rhs, e.lhs
+    else:
+        return None
+    loc = getattr(e, "loc", None)
+    leaves = getattr(resolve, "leaves", None)
+    rp = ref_path(ref)
+    lv = None
+    if leaves is not None and rp is not None:
+        root, path = rp
+        if root == "self":
+            path = prefix + path
+        if resolve(root, path) is None:
+            lv = dict(leaves(root, path) or [])
+    if rp is None or (lv is None and leaves is not None
+                      and resolve(rp[0], path) is not None):
+        raise UnsupportedConstructError(
+            "a struct literal is compared with something that is not a "
+            "struct attribute", loc=loc)
+    if not lv:
+        # A path this resolver does not lay out (``c.s`` through a
+        # sub-action handle, in the action's own problem): left for the
+        # action tree's cone, which does.
+        return None
+    vals = _literal_leaves(lit, {})
+    for n in vals:
+        if n not in lv:
+            raise UnsupportedConstructError(
+                "struct literal names %r, which is not a scalar field of %s"
+                % (n, ".".join(rp[1])), loc=loc)
+    if lit.default is not None:
+        for n in lv:
+            if n not in vals and not any(n.startswith(v + ".") for v in vals):
+                vals[n] = lit.default
+    if not vals:
+        return E.ExprConstant(value=1 if e.op is E.BinOp.Eq else 0)
+
+    def ref_(slot):
+        return E.ExprRefField(base=E.TypeExprRefSelf(), index=slot)
+    terms = [E.ExprBin(lhs=ref_(lv[n]), op=e.op,
+                       rhs=resolve_refs(vals[n], resolve, prefix))
+             for n in sorted(vals)]
     if len(terms) == 1:
         return terms[0]
     return E.ExprBool(op=E.BoolOp.And if e.op is E.BinOp.Eq else E.BoolOp.Or,
@@ -791,6 +1060,31 @@ def resolve_refs(e, resolve, prefix=()):
     agg = _aggregate_compare(e, resolve, prefix)
     if agg is not None:
         return agg
+    if isinstance(e, E.ExprIn) and isinstance(e.container, E.ExprSubscript) \
+            and isinstance(e.container.slice, E.ExprSlice) \
+            and not e.container.slice.is_bit_slice:
+        # `v in arr[lo..hi]` (3.1, 8.5.9): with constant bounds, membership in
+        # the slice's elements, one value each; with a random bound, one of
+        # the elements whose index is in the slice equals v (EX-CON.7)
+        g = _slice_guarded(e.container, resolve, prefix, getattr(e, "loc", None),
+                           what="membership")
+        if g is not None:
+            v = resolve_refs(e.value, resolve, prefix)
+            alts = [E.ExprBool(op=E.BoolOp.And, values=[
+                        c, E.ExprBin(lhs=v, op=E.BinOp.Eq, rhs=y)]) for c, y in g]
+            if not alts:
+                return E.ExprConstant(value=0)
+            return alts[0] if len(alts) == 1 else E.ExprBool(op=E.BoolOp.Or, values=alts)
+        elems = _unique_elements(e.container, resolve, prefix,
+                                 getattr(e, "loc", None), what="membership")
+        if elems is None:
+            raise UnsupportedConstructError(
+                "membership in a slice of something other than a fixed-size "
+                "array of scalars is not supported", loc=getattr(e, "loc", None))
+        if not elems:
+            return E.ExprConstant(value=0)       # an empty slice holds no value
+        return dc.replace(e, value=resolve_refs(e.value, resolve, prefix),
+                          container=ExprList(elts=elems))
     if (isinstance(e, E.ExprCall) and not e.args and isinstance(e.func, E.ExprAttribute)
             and e.func.attr == "size"):
         # `l.size()`: the list resolves to its slot, read as an input array.

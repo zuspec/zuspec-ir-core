@@ -21,7 +21,9 @@ bottom-up: the order LRM Example 281 lists.
 **A channel is state of its instance.** ``channel_c<T, D>`` (21.9.1) is
 ``2 + D`` slots of the instance that declares it: ``c.$count``, ``c.$head``
 and ``c.$buf0`` .. ``c.$buf<D-1>``, a ring of scalar elements, all 0 at
-construction. A channel whose element is not a scalar stays one opaque slot.
+construction; an array of channels has each element's under its index
+(``c[1].$count``), and a struct element its leaves (``c.$buf0.x``). A
+channel whose element is an array stays one opaque slot.
 
 **A register group's handle is state of its instance.** A
 ``reg_group_c`` (21.14.4) has one more slot, ``$handle``, after its fields:
@@ -37,9 +39,10 @@ from ...data_type import (DataTypeArray, DataTypeChandle, DataTypeChannel,
                           DataTypeComponent, DataTypeInt, DataTypeRef,
                           DataTypeRegister, DataTypeRegisterGroup)
 from ...scenario import ScCompInit, ScCompInstance, ScComponentTree, ScField
-from ...stmt import StmtAssign
+from ...stmt import StmtAnnAssign, StmtAssign, StmtReturn, StmtSuper
 from ..validate import UnsupportedConstructError
-from .layout import Leaf, field_leaves, is_struct, prefix_self, resolve
+from .layout import (Leaf, field_leaves, is_struct, prefix_self, resolve,
+                     value_leaves)
 
 #: The core-library types every register is (21.14.1), by IR name.
 REGISTER_BASES = frozenset(("addr_reg_pkg::reg_base_c", "addr_reg_pkg::reg_sized_c"))
@@ -68,20 +71,34 @@ CHANNEL_INDEX = DataTypeInt(bits=32, signed=False)
 def channel_leaves(f, types) -> Optional[List[Leaf]]:
     """The slots of channel attribute *f* (see the module docstring), or
     None if *f* is not a channel bc-style consumers can hold."""
-    dt = f.datatype
+    dt, names = f.datatype, [f.name]
+    if (isinstance(dt, DataTypeArray) and dt.size and dt.size > 0
+            and isinstance(dt.element_type, DataTypeChannel)):
+        # an array of channels: each element's slots under its index (``ch[1].$count``)
+        dt, names = dt.element_type, ["%s[%d]" % (f.name, i) for i in range(dt.size)]
     if not isinstance(dt, DataTypeChannel) or not dt.depth or dt.depth < 1:
         return None
     elem = dt.element_type
-    if elem is None or is_struct(elem, types) or isinstance(elem, DataTypeArray):
+    if elem is None or isinstance(resolve(elem, types), DataTypeArray):
         return None
-    out = [Leaf((f.name, "$count"), CHANNEL_INDEX, f, False),
-           Leaf((f.name, "$head"), CHANNEL_INDEX, f, False)]
-    out += [Leaf((f.name, "$buf%d" % i), elem, f, False) for i in range(dt.depth)]
+    out = []
+    for n in names:
+        out += [Leaf((n, "$count"), CHANNEL_INDEX, f, False),
+                Leaf((n, "$head"), CHANNEL_INDEX, f, False)]
+        for i in range(dt.depth):
+            if is_struct(elem, types):
+                # a struct element: its leaves under the buffer (``c.$buf0.x``)
+                out += value_leaves(elem, types, (n, "$buf%d" % i), f, False)
+            else:
+                out.append(Leaf((n, "$buf%d" % i), elem, f, False))
     return out
 
 
 #: the slot of a register group's address handle
 HANDLE = "$handle"
+#: the slot holding an instance's type tag, in a type whose functions a
+#: derived type overrides: ``comp.f()`` dispatches on it at run time (INH.9)
+TYPE_TAG = "$type"
 
 
 @dc.dataclass
@@ -103,6 +120,8 @@ class CompLayout:
     subs: Dict[str, Sub] = dc.field(default_factory=dict)
     #: the component-array fields, by name: their element count
     arrays: Dict[str, int] = dc.field(default_factory=dict)
+    #: the multi-dimensional ones (PSS 3.1), by name: every dimension's size
+    dims: Dict[str, List[int]] = dc.field(default_factory=dict)
     count: int = 1
 
     @property
@@ -123,6 +142,7 @@ class CompLayouts:
         self.types = types
         self._done: Dict[str, CompLayout] = {}
         self._open: List[str] = []
+        self._tags: Dict[int, bool] = {}
 
     # -- types ----------------------------------------------------------------
 
@@ -139,7 +159,7 @@ class CompLayouts:
     def field_type(self, f) -> Optional[str]:
         """The component type field *f* instantiates, or None if it is data."""
         dt = f.datatype
-        if isinstance(dt, DataTypeArray):
+        while isinstance(dt, DataTypeArray):
             dt = dt.element_type
         if isinstance(dt, DataTypeRef):
             dt = self.types.get(dt.ref_name)
@@ -211,6 +231,42 @@ class CompLayouts:
                 return fn
         return None
 
+    def tags_at(self, dt) -> bool:
+        """Does component type *dt* hold the :data:`TYPE_TAG` slot? The
+        first type of a chain that declares (or inherits) a function another
+        type derived from it overrides does: the slot is then at the same
+        place in every type below it."""
+        cache = self._tags
+        if id(dt) not in cache:
+            chain = self.chain(self.qname_of(dt))
+            cache[id(dt)] = (self._overridden(chain)
+                             and not any(self.tags_at(b) for b in chain[:-1]))
+        return cache[id(dt)]
+
+    def _overridden(self, chain) -> bool:
+        def names(t):
+            return {f.name for f in getattr(t, "functions", []) or []
+                    if not (getattr(f, "metadata", None) or {}).get("exec_kind")
+                    and not (getattr(f, "metadata", None) or {}).get("static")}
+        mine = set().union(*(names(t) for t in chain))
+        if not mine:
+            return False
+        seen = []
+        for t in self.types.values():
+            if t is chain[-1] or not isinstance(t, DataTypeComponent) \
+                    or any(t is s for s in seen):
+                continue
+            seen.append(t)
+            try:
+                sup = self.chain(self.qname_of(t))
+            except (AssertionError, UnsupportedConstructError):
+                continue        # a template's, over a parameter: never built
+
+            at = next((i for i, s in enumerate(sup) if s is chain[-1]), None)
+            if at is not None and any(names(s) & mine for s in sup[at + 1:]):
+                return True
+        return False
+
     def exec_block(self, qname: str, kind: str):
         """The ``exec`` block of *kind* type *qname* runs: its own, else the
         nearest base's."""
@@ -220,6 +276,54 @@ class CompLayouts:
                 if meta.get("exec_kind") == kind:
                     return fn
         return None
+
+    def exec_parts(self, qname: str, kind: str) -> List[Tuple[Any, List[Any]]]:
+        """The blocks of *kind* type *qname* runs, in order, as ``(function,
+        statements)``: :meth:`exec_block`, each top-level ``super;`` in it
+        replaced by its base's parts (LRM 20.1.4.2). Each part runs as a
+        block of its own, so a ``return;`` in a base's block ends that block
+        only. A block split at a ``super;`` may hold no ``return;`` and no
+        local declared before the ``super;``: neither would reach across the
+        split."""
+        chain = self.chain(qname)
+        return self._parts(chain, len(chain) - 1, kind)
+
+    def _parts(self, chain: List[Any], i: int, kind: str) -> List[Tuple[Any, List[Any]]]:
+        fn = None
+        while i >= 0 and fn is None:
+            fn = next((f for f in getattr(chain[i], "functions", []) or []
+                       if (getattr(f, "metadata", None) or {}).get("exec_kind") == kind),
+                      None)
+            i -= 1
+        if fn is None or not fn.body:
+            return []
+        body = list(fn.body)
+        if not any(isinstance(s, StmtSuper) for s in body):
+            return [(fn, body)]
+        ret = _find(body, StmtReturn)
+        if ret is not None:
+            raise UnsupportedConstructError(
+                "`return;` in an exec %s that holds `super;` is not supported"
+                % kind, loc=_loc(ret) or _loc(fn))
+        last = max(k for k, s in enumerate(body) if isinstance(s, StmtSuper))
+        for s in body[:last]:
+            if isinstance(s, StmtAnnAssign) and isinstance(s.target, E.ExprRefLocal):
+                raise UnsupportedConstructError(
+                    "local %r declared before `super;` in exec %s is not "
+                    "supported" % (s.target.name, kind), loc=_loc(s) or _loc(fn))
+        out: List[Tuple[Any, List[Any]]] = []
+        seg: List[Any] = []
+        for s in body:
+            if isinstance(s, StmtSuper):
+                if seg:
+                    out.append((fn, seg))
+                seg = []
+                out.extend(self._parts(chain, i, kind))
+            else:
+                seg.append(s)
+        if seg:
+            out.append((fn, seg))
+        return out
 
     # -- layouts --------------------------------------------------------------
 
@@ -246,6 +350,8 @@ class CompLayouts:
     def _build(self, qname: str) -> CompLayout:
         lay = CompLayout(qname=qname, dt=self.types[qname])
         for dt in self.chain(qname):
+            if self.tags_at(dt):
+                lay.slots.append((TYPE_TAG, Leaf((TYPE_TAG,), CHANNEL_INDEX, None, False)))
             for f in getattr(dt, "fields", []) or []:
                 tq = self.field_type(f)
                 if tq is None:
@@ -254,13 +360,22 @@ class CompLayouts:
                         lay.slots.append((leaf.name, leaf))
                     continue
                 if isinstance(f.datatype, DataTypeArray):
-                    n = f.datatype.size
-                    if n is None or n < 0:
-                        raise UnsupportedConstructError(
-                            "component array %r has no static size" % f.name,
-                            loc=_loc(f))
-                    lay.arrays[f.name] = n
-                    keys = ["%s[%d]" % (f.name, i) for i in range(n)]
+                    dims, at = [], f.datatype
+                    while isinstance(at, DataTypeArray):
+                        if at.size is None or at.size < 0:
+                            raise UnsupportedConstructError(
+                                "component array %r has no static size" % f.name,
+                                loc=_loc(f))
+                        dims.append(at.size)
+                        at = at.element_type
+                    # A multi-dimensional array (PSS 3.1) is keyed row-major,
+                    # ``codecs[i][j]``; ``arrays`` holds its outer size.
+                    lay.arrays[f.name] = dims[0]
+                    if len(dims) > 1:
+                        lay.dims[f.name] = dims
+                    keys = [f.name]
+                    for n in dims:
+                        keys = ["%s[%d]" % (k, i) for k in keys for i in range(n)]
                 else:
                     keys = [f.name]
                 for key in keys:
@@ -300,6 +415,115 @@ class CompLayouts:
         different action, there (:meth:`dispatch`)."""
         return [i for i, t in self.instances(ctx, comp)
                 if action is None or self.dispatch(t, action) == action]
+
+    # -- instance refs (PSS 3.1 9.1.5.3) ---------------------------------------
+
+    def instance_refs(self, root: str) -> Dict[Tuple[int, str], Tuple[Optional[int], Any]]:
+        """Each ``instance ref`` field of *root*'s tree, by ``(instance,
+        field)``: ``(target, loc)``, the instance ``init_down`` binds it to, or
+        None while it is null. A ref is read statically: only a top-level
+        ``a.r = b;`` (or ``= a.other_ref``) is followed; one assigned anywhere
+        else has target ``-1``, unknown, with that assignment's location."""
+        if root in getattr(self, "_irefs", {}):
+            return self._irefs[root]
+        lay = self.get(root)
+        paths = {"": (0, root)}
+        paths.update((p, (s.inst, s.type_qname)) for p, s in lay.subs.items())
+        by_inst = {i: (p, t) for p, (i, t) in paths.items()}
+        refs: Dict[Tuple[int, str], Tuple[Optional[int], Any]] = {}
+        for i, (p, t) in sorted(by_inst.items()):
+            for dt in self.chain(t):
+                for f in getattr(dt, "fields", []) or []:
+                    if (getattr(f, "pragmas", None) or {}).get("pss_instance") \
+                            and self.field_type(f) is None:
+                        refs[(i, f.name)] = (None, _loc(f))
+
+        def chain(e) -> Optional[List[str]]:
+            out: List[str] = []
+            while isinstance(e, E.ExprAttribute):
+                out.insert(0, e.attr)
+                e = e.value
+            return out if isinstance(e, E.TypeExprRefSelf) else None
+
+        def ref_of(i: int, names: List[str]) -> Optional[Tuple[int, str]]:
+            base = by_inst[i][0]
+            owner = ".".join(([base] if base else []) + names[:-1])
+            hit = paths.get(owner)
+            return (hit[0], names[-1]) if hit and (hit[0], names[-1]) in refs else None
+
+        def walk(i: int, s: Any, top: bool) -> None:
+            if isinstance(s, StmtAssign) and len(s.targets) == 1:
+                tc = chain(s.targets[0])
+                key = ref_of(i, tc) if tc else None
+                if key is not None:
+                    vc = chain(s.value)
+                    base = by_inst[i][0]
+                    vpath = ".".join(([base] if base else []) + (vc or []))
+                    vref = ref_of(i, vc) if vc else None
+                    if not top or vc is None:
+                        refs[key] = (-1, _loc(s))
+                    elif vref is not None:
+                        refs[key] = (refs[vref][0], _loc(s))
+                    elif vpath in paths:
+                        refs[key] = (paths[vpath][0], _loc(s))
+                    else:
+                        refs[key] = (-1, _loc(s))
+                    return
+            for v in (vars(s).values() if dc.is_dataclass(s) else ()):
+                for x in (v if isinstance(v, list) else [v]):
+                    if dc.is_dataclass(x) and not isinstance(x, type):
+                        walk(i, x, False)
+
+        if refs:
+            for kind, order in (("init_down", sorted(by_inst)),
+                                ("init_up", sorted(by_inst, reverse=True))):
+                for i in order:
+                    for _, stmts in self.exec_parts(by_inst[i][1], kind):
+                        for s in stmts:
+                            walk(i, s, True)
+        self.__dict__.setdefault("_irefs", {})[root] = refs
+        return refs
+
+    def ref_contexts(self, root: str, at: int, comp: str, loc=None) -> List[int]:
+        """The instances of type *comp* outside instance *at*'s subtree
+        (in *root*'s tree) that an action of *at* may run in through
+        ``instance ref`` fields (3.1 9.1.5.3): each bound instance's subtree,
+        and the refs in that, in turn. A ref whose target is not static, or
+        one that leads back to an instance holding it (9.1.5.3 b), is refused
+        here, where it would be a context."""
+        refs = self.instance_refs(root)
+        if not refs:
+            return []
+        lay = self.get(root)
+        types = {0: root}
+        types.update((s.inst, s.type_qname) for s in lay.subs.values())
+        span = lambda i: range(i, i + self.get(types[i]).count)
+        seen = set(span(at))
+        todo = list(span(at))
+        out: List[int] = []
+        while todo:
+            i = todo.pop(0)
+            for (holder, name), (t, rloc) in sorted(refs.items()):
+                if holder != i or t is None:
+                    continue
+                if t == -1:
+                    raise UnsupportedConstructError(
+                        "instance ref %r is a possible action-traversal context, "
+                        "but its target is not static: only a top-level "
+                        "assignment in exec init_down is followed (9.1.5.3)"
+                        % name, loc=rloc or loc)
+                if holder in span(t):
+                    raise UnsupportedConstructError(
+                        "instance ref %r leads back to the instance that holds "
+                        "it: a reference cycle in an action-traversal context "
+                        "(9.1.5.3 b)" % name, loc=rloc or loc)
+                for j in span(t):
+                    if j not in seen:
+                        seen.add(j)
+                        todo.append(j)
+                        if self.is_a(types[j], comp):
+                            out.append(j)
+        return out
 
     def dispatch(self, comp: str, action: str) -> str:
         """The action a traversal of *action* runs as in an instance of
@@ -392,25 +616,20 @@ def build_comp_tree(layouts: CompLayouts, root: str) -> ScComponentTree:
                         value=E.ExprConstant(value=COMP_UID_BASE + inst.id)))
         if stmts:
             tree.init.append(ScCompInit(instance=inst.id, kind="init", stmts=stmts))
-    for inst in tree.instances:
-        fn = layouts.exec_block(inst.type_qname, "init_down")
-        if fn is not None and fn.body:
-            tree.init.append(ScCompInit(instance=inst.id, kind="init_down",
-                                        stmts=list(fn.body)).copy_loc(fn))
-    for inst in _post_order(tree):
-        fn = layouts.exec_block(inst.type_qname, "init_up")
-        if fn is not None and fn.body:
-            tree.init.append(ScCompInit(instance=inst.id, kind="init_up",
-                                        stmts=list(fn.body)).copy_loc(fn))
+    for kind, order in (("init_down", tree.instances),
+                        ("init_up", _post_order(tree))):
+        for inst in order:
+            for fn, stmts in layouts.exec_parts(inst.type_qname, kind):
+                tree.init.append(ScCompInit(instance=inst.id, kind=kind,
+                                            stmts=stmts).copy_loc(fn))
     # Around the root action: run_start top-down, run_end
     # bottom-up.
     for kind, order, blocks in (("run_start", tree.instances, tree.run_start),
                                 ("run_end", _post_order(tree), tree.run_end)):
         for inst in order:
-            fn = layouts.exec_block(inst.type_qname, kind)
-            if fn is not None and fn.body:
+            for fn, stmts in layouts.exec_parts(inst.type_qname, kind):
                 blocks.append(ScCompInit(instance=inst.id, kind=kind,
-                                         stmts=list(fn.body)).copy_loc(fn))
+                                         stmts=stmts).copy_loc(fn))
     return tree
 
 
@@ -429,3 +648,19 @@ def _post_order(tree: ScComponentTree) -> List[ScCompInstance]:
 
 
 __all__ = ["CompLayout", "CompLayouts", "Sub", "build_comp_tree"]
+
+
+def _find(node: Any, cls: type) -> Any:
+    """The first *cls* statement in *node* (a statement or a list), or None."""
+    for x in (node if isinstance(node, (list, tuple)) else [node]):
+        if isinstance(x, cls):
+            return x
+        if dc.is_dataclass(x) and not isinstance(x, type):
+            for f in dc.fields(x):
+                v = getattr(x, f.name)
+                if isinstance(v, (list, tuple)) or (
+                        dc.is_dataclass(v) and type(v).__name__.startswith("Stmt")):
+                    hit = _find(v, cls)
+                    if hit is not None:
+                        return hit
+    return None

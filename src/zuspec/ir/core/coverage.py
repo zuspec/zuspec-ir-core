@@ -91,6 +91,8 @@ class CoverpointDef:
     goal: int = 100
     at_least: int = 1
     comment: str = ""
+    #: ``option.detect_overlap``: warn when two bins' range lists overlap
+    detect_overlap: bool = False
     loc: Optional[Any] = None
 
     @property
