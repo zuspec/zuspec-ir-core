@@ -36,6 +36,7 @@ from __future__ import annotations
 import dataclasses as dc
 from typing import Any, Dict, List, Optional, Tuple
 
+from ...data_type import DataTypeArray
 from ...fields import FieldKind
 from ... import expr as E
 from .constraints import leaf_domain, list_elem_domain, read_slots, ref_path
@@ -184,9 +185,19 @@ class ShapeTable(FlowTypes):
             out = f.kind == FieldKind.Output
             # an output's candidates are only a stream's partners
             cands = self._cands(inst, action, f) if (not out or kind == STREAM) else ()
-            ports.append((f.name, kind, out, pool, slots, cands,
-                          tuple(leaves[i].name[len(f.name) + 1:] for i in slots),
-                          tuple(bool(leaves[i].rand) for i in slots)))
+            # 4k2b2b: each element of an array (`x[2]`) is a port of its
+            # own, `x[0]` and `x[1]`, named as the pick of that element
+            elems = {}
+            if isinstance(self._type(f.datatype), DataTypeArray):
+                for i in slots:
+                    elems.setdefault(leaves[i].path[1], []).append(i)
+            for e, sl in (sorted(elems.items(), key=lambda x: int(x[0])) if elems
+                          else [(None, slots)]):
+                name = f.name if e is None else "%s[%s]" % (f.name, e)
+                pre = len(f.name) + 1 + (0 if e is None else len(e) + 1)
+                ports.append((name, kind, out, pool, tuple(sl), cands,
+                              tuple(leaves[i].name[pre:] for i in sl),
+                              tuple(bool(leaves[i].rand) for i in sl)))
         if not ports:
             return None
         prob = self.problems.get(action)

@@ -327,6 +327,9 @@ class ActivityReplicate(ActivityStmt):
     index_var: Optional[str] = dc.field(default=None)
     label: Optional[str] = dc.field(default=None)
     body: List[ActivityStmt] = dc.field(default_factory=list)
+    #: ``L: replicate ...`` -- the statement's own label (a named
+    #: sub-activity holding the copies); ``label`` is the ``R[]`` array.
+    stmt_label: Optional[str] = dc.field(default=None)
 
     def accept(self, v: 'Visitor') -> None:
         v.visitActivityReplicate(self)

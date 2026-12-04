@@ -398,6 +398,8 @@ class ScImportDecl(Base):
         struct_at: the positions (as for ``string_at``) whose declared
                    type is a plain-data struct, mapped to that type; a
                    backend passes such a value one field (leaf) at a time.
+        out_at:    the argument indices declared ``output`` or ``inout``
+                   (20.4.1 d/e), whose values the host hands back.
         qname:     the qualified name the front end resolved
                    (``dma_pkg::wait_done``), or ``None``; its scope is the
                    API the import belongs to (bc's API section).
@@ -411,6 +413,7 @@ class ScImportDecl(Base):
     ret_type: Optional[tuple] = dc.field(default=None)
     string_at: List = dc.field(default_factory=list)
     struct_at: Dict = dc.field(default_factory=dict)
+    out_at: List = dc.field(default_factory=list)
     qname: Optional[str] = dc.field(default=None)
     is_target: bool = dc.field(default=False)
     is_solve: bool = dc.field(default=False)
@@ -666,7 +669,12 @@ class ScActionNode(Base):
     #: B5: its buffer inputs bound to no output: each picks a completed
     #: object of its pool when the node is solved
     picks: List['ScBufferPick'] = dc.field(default_factory=list)
-    #: M9a3: a hidden node no activity traverses, inferred to feed buffer
+    #: 5b3: per output or claim reference whose object has covergroups,
+    #: ``(instance, pool path)`` for each component instance the node may
+    #: run in (``pss_top.b1_p``, LRM 18.7.1); for lowering only, not in the
+    #: image
+    cov_pools: Dict[str, List[Tuple[int, str]]] = dc.field(default_factory=dict)
+    #: M9a3:a hidden node no activity traverses, inferred to feed buffer
     #: input ``ref`` of node ``consumer``: ``(consumer, ref, candidate
     #: index)``; its constraints hold only while bc runs it. None: traversed
     inferred_for: Optional[Tuple[int, str, int]] = dc.field(default=None)

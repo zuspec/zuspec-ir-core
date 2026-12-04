@@ -63,7 +63,7 @@ from .constraints import (constraint_sites, default_path, expr_to_constraints, l
 from .layout import resolve as _rtype
 from .layout import (action_fields, domain_expr, is_ref, leaf_domain, object_layout, resolve,
                      struct_functions, subst_names, object_leaves)
-from .flow_checks import FlowChecks
+from .flow_checks import FlowChecks, FlowProblem
 from .flow_order import NO_LOOKAHEAD_CAUSES, FlowOrder, hidden
 from .icl import IclTable
 from .shapes import BUFFER, STREAM, ShapeTable
@@ -184,6 +184,21 @@ class TypeLayout:
     #: SELECT_BRANCH local scope -> its select's first branch scope (bug 26:
     #: which branches are alternatives of one select)
     select_of: Dict[int, int] = dc.field(default_factory=dict)
+    #: handle array -> its sizes, outermost first, when it has more than one
+    #: dimension (PSS 3.1 ``A a[3][2]``); a traversal's index is row-major
+    dims: Dict[str, Tuple[int, ...]] = dc.field(default_factory=dict)
+
+    def elem_key(self, base: str, handle: str, flat: int) -> str:
+        """The node key of element *flat* (row-major) of handle array
+        *handle*, named *base* in the scope: ``a[1][0]``."""
+        dims = self.dims.get(handle)
+        if not dims:
+            return "%s[%d]" % (base, flat)
+        subs = []
+        for n in reversed(dims):
+            subs.append(flat % n)
+            flat //= n
+        return base + "".join("[%d]" % i for i in reversed(subs))
 
     def _site(self, stmt, iters=()) -> Optional[_Site]:
         found = [s for s in self.sites if s.stmt is stmt and s.iters == tuple(iters)]
@@ -271,7 +286,7 @@ class Layouts:
         tq = getattr(f, "type_qname", None)
         if tq is None:
             dt = f.datatype
-            if isinstance(dt, DataTypeArray):
+            while isinstance(dt, DataTypeArray):
                 dt = dt.element_type
             if isinstance(dt, DataTypeRef):
                 tq = dt.ref_name
@@ -287,27 +302,38 @@ class Layouts:
                 continue
             lay.fields[f.name] = f.name
             if isinstance(f.datatype, DataTypeArray):
-                if f.datatype.size is None or f.datatype.size < 0:
+                dims = _array_dims(f.datatype)
+                if any(n is None or n < 0 for n in dims):
                     raise UnsupportedConstructError(
                         "handle array %r has no static size" % f.name, loc=_loc(f))
-                for i in range(f.datatype.size):
-                    lay.decls.append(_Decl("%s[%d]" % (f.name, i), tq))
+                if len(dims) > 1:
+                    lay.dims[f.name] = dims
+                # Nested arrays row-major: `a[0][0]`, `a[0][1]`, `a[1][0]`, ...
+                for i in range(_prod(dims)):
+                    lay.decls.append(_Decl(lay.elem_key(f.name, f.name, i), tq))
             else:
                 lay.decls.append(_Decl(f.name, tq))
         act = getattr(dt, "activity_ir", None)
         if act is not None:
             lay.scopes.append((ScopeKind.ACTIVITY, None))
             stmts = act.stmts if isinstance(act, ActivitySequenceBlock) else [act]
-            sizes = {f.name: f.datatype.size for f in action_fields(dt, self.types)
+            sizes = {f.name: _prod(_array_dims(f.datatype))
+                     for f in action_fields(dt, self.types)
                      if isinstance(f.datatype, DataTypeArray)
                      and self.handle_type(f) is not None}
             if sizes:
-                _pick_elements(stmts, sizes, {})
+                # `foreach (a[i])` over `A a[3][2]` counts the rows: 3.
+                outer = {f.name: f.datatype.size for f in action_fields(dt, self.types)
+                         if f.name in sizes}
+                _pick_elements(stmts, sizes, {}, outer)
                 if not isinstance(act, ActivitySequenceBlock):
                     dt.activity_ir = stmts[0]
             w = _Walker(self, lay)
             w.sched_cons = scheduling_constraints(stmts)
-            w.walk(stmts, "", [dict(lay.fields)], 0)
+            top = w.walk(stmts, "", [dict(lay.fields)], 0)
+            # Paths into named sub-activities, from outside the action
+            # (11.8.3); the top activity scope itself is unnamed.
+            lay.fields.update((k, v) for k, v in top.items() if "." in k)
         rel = len(lay.own)
         for d in lay.decls:
             d.rel_base = rel
@@ -316,7 +342,69 @@ class Layouts:
         return lay
 
 
-def _pick_elements(stmts, sizes: Dict[str, int], counts: Dict[str, int]) -> None:
+def _select_lookahead(s) -> Optional[E.Expr]:
+    """Lookahead over a ``select`` whose every branch opens with activity
+    constraints (``select { d1; d2; }``, LRM 16.4.11, Ex 157): the values
+    chosen before it must leave one branch's constraints satisfiable, so
+    ``(g1 && c1...) || (g2 && c2...)`` holds in the select's own scope.
+    Each branch's constraints are those in its body (through plain
+    ``sequence`` blocks), each of which must hold if it is taken. None when a branch has none (it is then always
+    possible), or one is a soft, dist, unique or foreach."""
+    if s.allow_none:
+        return None
+    arms = []
+    for br in s.branches:
+        if br.infeasible is not None:
+            continue
+        conj = [] if br.guard is None else [br.guard]
+        body = list(br.body)
+        while body:
+            st = body.pop(0)
+            if isinstance(st, ActivitySequenceBlock):
+                body[:0] = st.stmts
+            elif isinstance(st, ActivityConstraint):
+                for e in st.constraints:
+                    if isinstance(e, E.ExprCall):
+                        return None
+                    conj.append(e)
+        if len(conj) == (br.guard is not None):
+            return None
+        arms.append(conj[0] if len(conj) == 1 else E.ExprBool(op=E.BoolOp.And, values=conj))
+    if not arms:
+        return None
+    return arms[0] if len(arms) == 1 else E.ExprBool(op=E.BoolOp.Or, values=arms)
+
+
+def _array_dims(dt) -> Tuple[int, ...]:
+    """The sizes of nested array type *dt*, outermost first."""
+    dims = []
+    while isinstance(dt, DataTypeArray):
+        dims.append(dt.size)
+        dt = dt.element_type
+    return tuple(dims)
+
+
+def _prod(dims) -> int:
+    n = 1
+    for d in dims:
+        n *= d
+    return n
+
+
+def _fold_index(e):
+    """A row-major index ``i*2 + j`` folded to a constant once its names
+    are fixed (an unrolled loop iteration), else *e* itself."""
+    if isinstance(e, E.ExprBin) and e.op in (E.BinOp.Add, E.BinOp.Mult):
+        lhs, rhs = _fold_index(e.lhs), _fold_index(e.rhs)
+        if isinstance(lhs, E.ExprConstant) and isinstance(rhs, E.ExprConstant) \
+                and isinstance(lhs.value, int) and isinstance(rhs.value, int):
+            return E.ExprConstant(value=lhs.value + rhs.value if e.op is E.BinOp.Add
+                                  else lhs.value * rhs.value)
+    return e
+
+
+def _pick_elements(stmts, sizes: Dict[str, int], counts: Dict[str, int],
+                   outer: Optional[Dict[str, int]] = None) -> None:
     """Rewrite, in place, each traversal ``aa[i]`` of a handle array with a
     computed index into ``match (i) { [0]: aa[0]; ... }``.
 
@@ -326,6 +414,13 @@ def _pick_elements(stmts, sizes: Dict[str, int], counts: Dict[str, int]) -> None
     the array is refused here (an out-of-range index is an error, 8.8.2).
     """
     for k, s in enumerate(stmts):
+        if isinstance(s, ActivityTraversal) and s.handle in sizes \
+                and isinstance(s.index, E.ExprBin):
+            s = stmts[k] = dc.replace(s, index=_fold_index(s.index))
+            if isinstance(s.index, E.ExprConstant) and s.index.value >= sizes[s.handle]:
+                raise UnsupportedConstructError(
+                    "an element past the end of the handle array %r (%d elements) "
+                    "is traversed" % (s.handle, sizes[s.handle]), loc=_loc(s))
         if isinstance(s, ActivityTraversal) and s.index is not None \
                 and s.handle in sizes and not (
                     isinstance(s.index, E.ExprConstant) and isinstance(s.index.value, int)):
@@ -352,7 +447,7 @@ def _pick_elements(stmts, sizes: Dict[str, int], counts: Dict[str, int]) -> None
             # `foreach (h : aa)` over a handle array: a counted loop of its
             # size, the body's `h` already read as `aa[<index>]`.
             s = stmts[k] = ActivityRepeat(
-                count=E.ExprConstant(value=sizes[coll.attr]),
+                count=E.ExprConstant(value=(outer or sizes)[coll.attr]),
                 index_var=s.index_var, body=s.body, loc=getattr(s, "loc", None))
         if isinstance(s, ActivityRepeat):
             if s.index_var and _indexes_handles(s.body, s.index_var, sizes):
@@ -368,7 +463,7 @@ def _pick_elements(stmts, sizes: Dict[str, int], counts: Dict[str, int]) -> None
                         "a loop whose index %r picks elements of a handle array "
                         "must have a constant count" % s.index_var, loc=_loc(s))
                 n, h = _index_bound(s.body, s.index_var, sizes)
-                if s.count.value > n:
+                if h is not None and s.count.value > n:
                     raise UnsupportedConstructError(
                         "%s[%s] runs past the end of the handle array %r (size %d): "
                         "the loop counts to %d" % (h, s.index_var, h, n, s.count.value),
@@ -378,23 +473,23 @@ def _pick_elements(stmts, sizes: Dict[str, int], counts: Dict[str, int]) -> None
                     loc=getattr(s, "loc", None)) for i in range(s.count.value)]
                 stmts[k] = ActivitySequenceBlock(stmts=its, loc=getattr(s, "loc", None))
                 for it in its:
-                    _pick_elements(it.stmts, sizes, counts)
+                    _pick_elements(it.stmts, sizes, counts, outer)
                 continue
             c = dict(counts)
             if s.index_var:
                 c.pop(s.index_var, None)
                 if isinstance(s.count, E.ExprConstant) and isinstance(s.count.value, int):
                     c[s.index_var] = s.count.value
-            _pick_elements(s.body, sizes, c)
+            _pick_elements(s.body, sizes, c, outer)
             continue
         for attr in ("stmts", "body", "if_body", "else_body"):
             sub = getattr(s, attr, None)
             if isinstance(sub, list):
-                _pick_elements(sub, sizes, counts)
+                _pick_elements(sub, sizes, counts, outer)
         for br in getattr(s, "branches", None) or []:
-            _pick_elements(getattr(br, "body", None) or [], sizes, counts)
+            _pick_elements(getattr(br, "body", None) or [], sizes, counts, outer)
         for case in getattr(s, "cases", None) or []:
-            _pick_elements(case.body, sizes, counts)
+            _pick_elements(case.body, sizes, counts, outer)
 
 
 def _index_name(x) -> Optional[str]:
@@ -406,15 +501,23 @@ def _index_name(x) -> Optional[str]:
 def _indexes_handles(body, var: str, sizes: Dict[str, int]) -> bool:
     """Whether a traversal in *body* indexes a handle array by *var*."""
     return any(isinstance(s, ActivityTraversal) and s.handle in sizes
-               and _index_name(s.index) == var for s in _activity_stmts(body))
+               and var in _index_names(s.index) for s in _activity_stmts(body))
 
 
-def _index_bound(body, var: str, sizes: Dict[str, int]) -> Tuple[int, str]:
+def _index_names(x) -> set:
+    """The names in index *x*, a row-major ``i*2 + j`` included."""
+    if isinstance(x, E.ExprBin):
+        return _index_names(x.lhs) | _index_names(x.rhs)
+    name = _index_name(x)
+    return {name} if name else set()
+
+
+def _index_bound(body, var: str, sizes: Dict[str, int]) -> Tuple[int, Optional[str]]:
     """The size and name of the smallest handle array *body* indexes by
     *var*: the count the loop may not exceed (8.8.2)."""
-    return min((sizes[s.handle], s.handle) for s in _activity_stmts(body)
-               if isinstance(s, ActivityTraversal) and s.handle in sizes
-               and _index_name(s.index) == var)
+    return min(((sizes[s.handle], s.handle) for s in _activity_stmts(body)
+                if isinstance(s, ActivityTraversal) and s.handle in sizes
+                and _index_name(s.index) == var), default=(0, None))
 
 
 def _activity_stmts(stmts):
@@ -454,13 +557,58 @@ def _target_path(e) -> Optional[List[str]]:
     return names[::-1] or None
 
 
-def schedule_order(members, cons) -> Tuple[list, list, set]:
+def traversed_names(stmts) -> set:
+    """The labels and handles of every statement an activity traverses or
+    labels, at any depth: a scheduling-constraint target not in it is never
+    traversed, and its constraint holds vacuously (LRM 16.2 d)."""
+    out = set()
+    for st in _activity_stmts(stmts):
+        out |= {getattr(st, "label", None), getattr(st, "handle", None)} - {None}
+    return out
+
+
+def live_target(t, traversed) -> bool:
+    """Whether scheduling-constraint target *t* may be traversed: anything
+    but a plain name missing from *traversed*."""
+    p = _target_path(t)
+    return not (p and len(p) == 1 and p[0] not in traversed)
+
+
+_BRANCHY = (ActivityIfElse, ActivitySelect, ActivityMatch, ActivitySequenceBlock)
+
+
+def _branch_names(m) -> set:
+    """The labels and handles under schedule member *m* that it reaches at
+    most once: through ``if``, ``select``, ``match`` and sequence blocks, not
+    loops nor nested ``parallel``/``schedule`` blocks."""
+    out = set()
+    if not isinstance(m, _BRANCHY):
+        return out
+    subs = []
+    for attr in ("stmts", "if_body", "else_body"):
+        sub = getattr(m, attr, None)
+        if isinstance(sub, list):
+            subs.extend(sub)
+    for br in list(getattr(m, "branches", None) or []) + \
+            list(getattr(m, "cases", None) or []):
+        subs.extend(getattr(br, "body", None) or [])
+    for st in subs:
+        out |= {getattr(st, "label", None), getattr(st, "handle", None)} - {None}
+        out |= _branch_names(st)
+    return out
+
+
+def schedule_order(members, cons, traversed=None) -> Tuple[list, list, set]:
     """What the scheduling constraints *cons* ask of these schedule
     *members*: ``sequence`` edges ``(i, j)``, ``parallel`` member lists, and
     the ids of the constraints that apply here. A constraint applies when
-    one of its targets names a member (its label, or its traversed handle);
-    v0 then needs every target to name a member of this schedule (LRM 16.2:
-    not one traversed more than once, nor a member's sub-action)."""
+    one of its targets names a member (its label, or its traversed handle),
+    or a statement a member reaches in one of its branches; a ``sequence``
+    target in a branch orders the whole member. A target not in
+    *traversed* (the activity's :func:`traversed_names`) is never traversed
+    and is dropped (LRM 16.2 d). v0 needs every other target to name a
+    member of this schedule (LRM 16.2: not one traversed more than once,
+    nor a member's sub-action)."""
     names: Dict[str, int] = {}
     twice = set()
     for i, m in enumerate(members):
@@ -468,22 +616,46 @@ def schedule_order(members, cons) -> Tuple[list, list, set]:
             if n in names:
                 twice.add(n)
             names[n] = i
+    nested: Dict[str, int] = {}
+    for i, m in enumerate(members):
+        for n in _branch_names(m):
+            if n in nested or n in names:
+                twice.add(n)
+            nested[n] = i
     before, together, used = [], [], set()
     for c in cons:
         paths = [_target_path(t) for t in c.targets]
-        if not any(p and p[0] in names for p in paths):
+        if traversed is not None:
+            paths = [p for p in paths
+                     if not (p and len(p) == 1 and p[0] not in traversed)]
+        if not any(p and (p[0] in names or p[0] in nested) for p in paths):
             continue
+        idx, seen_in = [], {}
         for p in paths:
-            if p is None or len(p) != 1 or p[0] not in names:
+            if p is None or len(p) != 1 or (p[0] not in names and p[0] not in nested):
                 raise UnsupportedConstructError(
                     "scheduling constraint target %r is not a member of the same "
-                    "schedule; relating sub-actions or members of different blocks "
-                    "needs the planner (P4)" % ".".join(p or ["?"]), loc=_loc(c))
+                    "schedule; relating sub-actions of compound members, or members "
+                    "of different blocks, needs their activities to synchronize "
+                    "with each other: not supported (LRM 16.2)"
+                    % ".".join(p or ["?"]), loc=_loc(c))
             if p[0] in twice:
                 raise UnsupportedConstructError(
                     "scheduling constraint target %r is traversed more than once "
                     "(LRM 16.2 c)" % p[0], loc=_loc(c))
-        idx = [names[p[0]] for p in paths]
+            i = names[p[0]] if p[0] in names else nested[p[0]]
+            if p[0] in nested and c.is_parallel:
+                raise UnsupportedConstructError(
+                    "parallel constraint target %r is inside schedule member %d; "
+                    "only whole members can be made to start together"
+                    % (p[0], i + 1), loc=_loc(c))
+            other = seen_in.setdefault(i, p[0])
+            if other != p[0]:
+                raise UnsupportedConstructError(
+                    "scheduling constraint targets %r and %r are in the same "
+                    "schedule member %d; ordering within a member is not "
+                    "supported yet" % (other, p[0], i + 1), loc=_loc(c))
+            idx.append(i)
         used.add(id(c))
         if c.is_parallel:
             together.append(idx)
@@ -492,13 +664,13 @@ def schedule_order(members, cons) -> Tuple[list, list, set]:
     return before, together, used
 
 
-def plan_of_schedule(s, cons, types):
+def plan_of_schedule(s, cons, types, traversed=None):
     """``schedule`` *s*'s members, their plan (xf/plan) under the
     scheduling constraints *cons* of the activity, and the ids of those that
     apply to *s*. Raises the plan's errors (CycleError, ParallelError)."""
     from ..plan import plan_schedule
     members = schedule_members(s)
-    before, together, used = schedule_order(members, cons)
+    before, together, used = schedule_order(members, cons, traversed)
     plan = plan_schedule(schedule_footprints(members, types), before, together)
     return members, plan, used
 
@@ -582,6 +754,9 @@ class _Walker:
         self.sched_cons: list = []
         #: the index variables of the (unrolled-at-run-time) loops being walked
         self.loop_vars: List[str] = []
+        #: the names each finished ``walk`` declared, for the statement that
+        #: opened it
+        self.opened: List[Dict[str, str]] = []
 
     def _scope(self, kind: ScopeKind, parent: int, block=None, part=None) -> int:
         self.lay.scopes.append((kind, parent))
@@ -604,12 +779,42 @@ class _Walker:
             out.update(scope)
         return out
 
-    def walk(self, stmts, prefix: str, chain, scope: int, iters=(), consts=None) -> None:
+    def walk(self, stmts, prefix: str, chain, scope: int, iters=(), consts=None) -> dict:
         chain = chain + [{}]
         for s in stmts or []:
             self.stmt(s, prefix, chain, scope, iters, consts or {})
+        self.opened.append(chain[-1])
+        return chain[-1]
 
     def stmt(self, s, prefix, chain, scope, iters=(), consts=None) -> None:
+        # A labeled block is a named sub-activity (11.8.3): the handles
+        # declared directly in it are `label.h` in the enclosing scope, and
+        # its own named sub-activities `label.inner.h`. An unnamed block
+        # passes on only the named paths.
+        mark = len(self.opened)
+        self._stmt(s, prefix, chain, scope, iters, consts)
+        inner, self.opened[mark:] = self.opened[mark:], []
+        label = getattr(s, "label", None)
+        rep = isinstance(s, ActivityReplicate) and label is not None
+        # `L: replicate (N) R[]: S` is a named sub-activity `L` holding the
+        # copies: its paths are `L.R[i].h`. Without `R[]` the copies share
+        # one walk, so (as unlabeled) only the dotted paths pass on.
+        if isinstance(s, ActivityReplicate):
+            outer = getattr(s, "stmt_label", None)
+        else:
+            outer, label = label, None
+        for i, names in enumerate(inner):
+            for k, v in names.items():
+                if rep:
+                    k = "%s[%d].%s" % (label, i, k)
+                elif "." not in k and isinstance(s, ActivityReplicate):
+                    continue
+                if outer is not None:
+                    chain[-1]["%s.%s" % (outer, k)] = v
+                elif "." in k:
+                    chain[-1][k] = v
+
+    def _stmt(self, s, prefix, chain, scope, iters=(), consts=None) -> None:
         consts = consts or {}
         lay = self.lay
         if isinstance(s, ActivityFieldDecl):
@@ -642,18 +847,20 @@ class _Walker:
             key = base
             if base is not None and s.index is not None:
                 idx = s.index
-                key = ("%s[%d]" % (base, idx.value)
+                key = (lay.elem_key(base, s.handle, idx.value)
                        if isinstance(idx, E.ExprConstant) and isinstance(idx.value, int)
                        else None)
-            if key is not None and (s.inline_constraints or s.comp_expr is not None) \
+            if key is not None \
                     and any(o.key == key and o.scope == scope and o.iters == tuple(iters)
                             for o in lay.sites):
-                # O-P1-3: which traversal's values would a constraint over
-                # the handle see? Refused rather than guessed.
+                # 11.3.1.1 c: a named handle is traversed once in a
+                # sequential/parallel/schedule scope (O-P1-3: and which
+                # traversal would a constraint over it see?). A block of its
+                # own is a new scope entry that resets it (13.4.8).
                 raise UnsupportedConstructError(
-                    "handle %r is traversed again in the same activity scope, "
-                    "with an inline constraint; traverse it in a block of its "
-                    "own (13.4.8)" % s.handle, loc=_loc(s))
+                    "handle %r is traversed again in the same activity scope "
+                    "(LRM 11.3.1.1 c); traverse it in a block of its own "
+                    "(13.4.8)" % s.handle, loc=_loc(s))
             lay.sites.append(_Site(s, key, scope, self._names(chain), tuple(iters),
                                    dict(consts), tuple(self.loop_vars)))
             return
@@ -723,6 +930,11 @@ class _Walker:
                 self.lay.select_of[sub] = first
                 if br.infeasible is None:       # a branch that can never run has no nodes
                     self.walk(br.body, prefix, chain, sub, iters, consts)
+            either = _select_lookahead(s)
+            if either is not None:
+                self.lay.constraints.append(_Constraint(
+                    ActivityConstraint(constraints=[either]), scope,
+                    self._names(chain), dict(consts)))
             return
         if isinstance(s, ActivityIfElse):
             self.walk(s.if_body, prefix, chain,
@@ -822,6 +1034,9 @@ class TreeBuilder:
         self._prev: Dict[Tuple[int, str], Dict[str, int]] = {}
         #: (node, constraint) tying a read to the node's choice of instance
         self._comp_ties: List[Tuple[int, Any, str]] = []
+        #: an inferred node -> the instance of its consumer it was inferred
+        #: for: its own offset holds only there (``_instances``)
+        self._inst_for: Dict[int, int] = {}
         for n in self.tree.nodes:
             if len(n.comp) > 1:
                 n.comp_slot = self.tree.size
@@ -833,6 +1048,9 @@ class TreeBuilder:
         self._live_from: Dict[int, int] = {}
         #: B5d: a picked buffer input's leaf slot -> the node's pick index
         self._pick_of: Dict[int, int] = {}
+        #: 1e (INF.10, 14.1): the two sides' leaf slots of each ``a == b``
+        #: on aggregates (``constraints._aggregate_compare``)
+        self._same_obj: List[Tuple[list, list]] = []
         #: each state input and ``prev``: (node, pool id, current-object
         #: slot -> the slot reading it), for the flow ties (``_ties``)
         self._state_reads: List[Tuple[int, int, Dict[int, int]]] = []
@@ -840,6 +1058,7 @@ class TreeBuilder:
         self._exec_claims()
         self._claim_disjoint()
         self._cones()
+        self._same_objects()
         return self.tree
 
     def _claim_disjoint(self) -> None:
@@ -1060,6 +1279,7 @@ class TreeBuilder:
         ctx = (_owner(self.tree.nodes[parent].type_qname) if parent is not None
                else self.root_comp)
         cands = self.comps.candidates(ctx, _owner(qname), action=qname)
+        cands += self._ref_candidates(qname, parent, loc)
         if not cands and self.comps.candidates(ctx, _owner(qname)):
             raise UnsupportedConstructError(
                 "action %r runs in no instance of %r in the subtree of %r: "
@@ -1071,6 +1291,37 @@ class TreeBuilder:
                 "the subtree of %r, its context (9.1.5.1)"
                 % (qname, _owner(qname), ctx), loc=loc)
         return cands
+
+    def _abs_comps(self, nid: Optional[int]) -> List[int]:
+        """The instances (in the root's tree) node *nid* may run in."""
+        if nid is None:
+            return [0]
+        n = self.tree.nodes[nid]
+        return sorted({a + r for a in self._abs_comps(n.parent) for r in n.comp})
+
+    def _ref_candidates(self, qname: str, parent: Optional[int], loc) -> List[int]:
+        """The instances reached through ``instance ref`` fields (3.1
+        9.1.5.3) that run *qname*, as offsets from the context's instance:
+        negative when the bound instance is outside its subtree. One set of
+        offsets serves every instance the context may be."""
+        comp = _owner(qname)
+        out: Optional[List[int]] = None
+        for a in self._abs_comps(parent):
+            rels = [j - a for j in self.comps.ref_contexts(self.root_comp, a, comp, loc)
+                    if self.comps.dispatch(self._comp_type(j), qname) == qname]
+            if out is not None and rels != out:
+                raise UnsupportedConstructError(
+                    "action %r reaches its instances through instance refs "
+                    "that differ between the instances its context may be in "
+                    "(9.1.5.3)" % qname, loc=loc)
+            out = rels
+        return out or []
+
+    def _comp_type(self, inst: int) -> str:
+        if inst == 0:
+            return self.root_comp
+        return next(s.type_qname for s in self.comps.get(self.root_comp).subs.values()
+                    if s.inst == inst)
 
     # -- nodes, scopes, sites -------------------------------------------------
 
@@ -1152,7 +1403,36 @@ class TreeBuilder:
                 return None                     # a child action, not a struct
             return [(name, s) for name, s, _ in found]
         resolve.leaves = leaves
+        resolve.tie = lambda a, b: self._same_obj.append((a, b))
         return resolve
+
+    def _same_objects(self) -> None:
+        """``tree.same_objects``: ``(node, node)`` for each ``a == b``
+        between two traversals' whole picked buffer inputs, which makes
+        them one object (14.1, Ex 191): the activation lets the second
+        pick only the first's object, and infers one producer for both."""
+        def pick(slots):
+            nodes = {self._owner_of(s) for s in slots}
+            if len(nodes) != 1 or any(s not in self._pick_of for s in slots):
+                return None
+            nid = nodes.pop()
+            pk = self.tree.nodes[nid].picks[self._pick_of[slots[0]]]
+            return nid if sorted(pk.slots) == sorted(slots) else None
+        out = []
+        for a, b in self._same_obj:
+            na, nb = pick(a), pick(b)
+            if na is not None and nb is not None and na != nb and (na, nb) not in out:
+                for nid in (na, nb):
+                    n = self.tree.nodes[nid]
+                    if len(n.picks) > 1:
+                        # 4k2b2a: the activation ties one input per node
+                        raise UnsupportedConstructError(
+                            "an '==' between buffer inputs of %r, which picks "
+                            "%d buffer objects, is not supported yet" % (
+                                n.type_qname, len(n.picks)),
+                            loc=_loc(self.layouts.types.get(n.type_qname)))
+                out.append((na, nb))
+        self.tree.same_objects = out
 
     def _lookup(self, nid: int, path, names: Dict[str, str]) -> Optional[int]:
         """The absolute slot *path* names from node *nid*, or None."""
@@ -1166,16 +1446,27 @@ class TreeBuilder:
         for i, leaf in enumerate(lay.own):
             if leaf.name == name:
                 return node.base + i
-        head = path[0]
-        base, br, idx = head.partition("[")
-        key = names.get(base)
-        if key is None or len(path) < 2:
+        child, rest = self._head(nid, path, names)
+        if child is None or not rest:
             return None
-        key = key + br + idx
-        child = self._child.get((nid, key))
-        if child is None:
-            return None
-        return self._lookup(child, path[1:], dict(self._lay[child].fields))
+        return self._lookup(child, rest, dict(self._lay[child].fields))
+
+    def _head(self, nid: int, path, names: Dict[str, str]):
+        """``(child, rest)``: the child of node *nid* that the longest head
+        of *path* names -- a handle, or a path through named sub-activities
+        (``my_seq.my_rep.a``, 11.8.3) -- and the rest of *path*; or
+        ``(None, None)``."""
+        path = list(path)
+        for j in range(len(path), 0, -1):
+            base, br, idx = path[j - 1].partition("[")
+            key = names.get(".".join(path[:j - 1] + [base]))
+            if key is None:
+                key = names.get(".".join(path[:j]))
+                br = idx = ""
+            child = self._child.get((nid, key + br + idx)) if key is not None else None
+            if child is not None:
+                return child, path[j:]
+        return None, None
 
     def _leaves_under(self, nid: int, path, names: Dict[str, str]) -> list:
         """``[(name, slot, layout.Leaf)]``: the scalar *path* names from node
@@ -1190,13 +1481,11 @@ class TreeBuilder:
                if lf.name == name or lf.name.startswith(name + ".")]
         if own:
             return own
-        base, br, idx = path[0].partition("[")
-        key = names.get(base)
-        child = self._child.get((nid, key + br + idx)) if key is not None else None
+        child, rest = self._head(nid, path, names)
         if child is None:
             return []
-        if len(path) > 1:
-            return self._leaves_under(child, path[1:], dict(self._lay[child].fields))
+        if rest:
+            return self._leaves_under(child, rest, dict(self._lay[child].fields))
         return self._subtree_leaves(child)
 
     def _subtree_leaves(self, nid: int) -> list:
@@ -1281,6 +1570,9 @@ class TreeBuilder:
     def _instances(self, nid: int) -> List[int]:
         """Every component instance node *nid* may run in, by id."""
         node = self.tree.nodes[nid]
+        if nid in self._inst_for:
+            # inferred for its consumer in one instance (12.3 over an array)
+            return [self._inst_for[nid] + c for c in node.comp]
         parents = self._instances(node.parent) if node.parent is not None else [0]
         return sorted({p + c for p in parents for c in node.comp})
 
@@ -1426,9 +1718,15 @@ class TreeBuilder:
         base = None
         if isinstance(e, E.ExprAttribute):
             base, key = e.value, e.attr
-        elif (isinstance(e, E.ExprSubscript) and isinstance(e.value, E.ExprAttribute)
-              and isinstance(e.slice, E.ExprConstant) and isinstance(e.slice.value, int)):
-            base, key = e.value.value, "%s[%d]" % (e.value.attr, e.slice.value)
+        else:
+            # ``codecs[2][1]``: constant subscripts, innermost first
+            idx, v = [], e
+            while (isinstance(v, E.ExprSubscript) and isinstance(v.slice, E.ExprConstant)
+                   and isinstance(v.slice.value, int)):
+                idx.insert(0, v.slice.value)
+                v = v.value
+            if idx and isinstance(v, E.ExprAttribute):
+                base, key = v.value, v.attr + "".join("[%d]" % i for i in idx)
         if base is not None:
             slot, off, tq = self._comp_path(base, owner, target, loc)
             sub = self.comps.get(tq).subs.get(key)
@@ -1514,6 +1812,40 @@ class TreeBuilder:
                 if kind is not None:
                     flow_refs[(node.id, f.name)] = (f.kind == FieldKind.Output,
                                                     kind.name.lower())
+                if f.kind not in (FieldKind.Lock, FieldKind.Share) \
+                        and isinstance(f.datatype, DataTypeArray):
+                    # 4k2b: a flow-object array (`input s_t x[2]`) is one
+                    # reference per element, `x[0]` and `x[1]`
+                    for ref, et, el, ix in self._ref_elems(node, f, leaves):
+                        ekind = getattr(resolve(et, self.layouts.types), "flow_kind", None)
+                        if f.kind == FieldKind.Output:
+                            self._cov_pools(node, f, ref, et, ix)
+                        if ekind is not None:
+                            flow_refs[(node.id, ref)] = (f.kind == FieldKind.Output,
+                                                         ekind.name.lower())
+                        if ekind is not None and ekind.name == "STATE":
+                            self._state(node, f, el, ref, et, ix)
+                        elif ekind is not None and ekind.name == "BUFFER" \
+                                and f.kind == FieldKind.Input:
+                            if (node.id, f.name) not in bound \
+                                    and (node.id, ref) not in bound:
+                                self._pick(node, f, el, ref, et, ix)
+                        elif ekind is not None and ekind.name == "BUFFER" \
+                                and f.kind == FieldKind.Output:
+                            outputs.append((node, f, el, ref, et, ix))
+                        else:
+                            raise UnsupportedConstructError(
+                                "%s array %r of %r: not supported yet"
+                                % ((ekind.name.lower() if ekind else "reference"),
+                                   f.name, node.type_qname), loc=_loc(f))
+                    continue
+                if f.kind in (FieldKind.Output, FieldKind.Lock, FieldKind.Share):
+                    if isinstance(f.datatype, DataTypeArray):
+                        for i in range(max(f.datatype.size, 0)):
+                            self._cov_pools(node, f, "%s[%d]" % (f.name, i),
+                                            f.datatype.element_type)
+                    else:
+                        self._cov_pools(node, f, f.name, f.datatype)
                 if f.kind in (FieldKind.Lock, FieldKind.Share):
                     self._claims(node, f, leaves)
                 elif kind is not None and kind.name == "STATE":
@@ -1527,7 +1859,7 @@ class TreeBuilder:
                 elif f.kind == FieldKind.Input and (node.id, f.name) not in bound:
                     self._pick(node, f, leaves)
                 elif f.kind == FieldKind.Output:
-                    outputs.append((node, f, leaves))
+                    outputs.append((node, f, leaves, f.name, f.datatype))
         for pid, field, play, nid, ref in self._prev_infer_pending:
             # M9a5c: an inferred writer's object is the next writer's prev
             into = self._prev[(nid, ref)]
@@ -1578,7 +1910,7 @@ class TreeBuilder:
                     "(18.2)" % (r[6], "inputs" if f.kind == FieldKind.Output
                                 else "outputs"), loc=_loc(f))
             for k, _ in r[4]:
-                shape_work.append((node, k, f))
+                shape_work.append((node, k, f, f.name))
         if self._infer is None:
             return []
         n0 = len(tree.nodes)
@@ -1594,6 +1926,13 @@ class TreeBuilder:
                 if not is_ref(f) or f.kind != FieldKind.Input or (node.id, f.name) in bound:
                     continue
                 kind = getattr(resolve(f.datatype, self.layouts.types), "flow_kind", None)
+                if kind is not None and kind.name == "STATE" \
+                        and isinstance(f.datatype, DataTypeArray) \
+                        and any(self.table.elem_bound(k, node.type_qname, f)
+                                for k in self._instances(node.id)):
+                    # 4k2c: each element reads its own pool's current
+                    # object; no writer is inferred for it
+                    continue
                 if kind is not None and kind.name == "STATE":
                     # M9a5: writers inferred when the current object
                     # cannot satisfy the read
@@ -1602,10 +1941,20 @@ class TreeBuilder:
                                      self._infer.state_slots(k, node.type_qname, f.name),
                                      0, [MAX_SLOTS], None))
                     continue
+                if kind is None and isinstance(f.datatype, DataTypeArray):
+                    # 4k2b2b: a buffer input array is fed through its
+                    # shape port, which every element picks from
+                    kind = getattr(resolve(f.datatype.element_type, self.layouts.types),
+                                   "flow_kind", None)
                 if kind is None or kind.name != "BUFFER":
                     continue
+                refs = [f.name]
+                if isinstance(f.datatype, DataTypeArray):
+                    refs = ["%s[%d]" % (f.name, i)
+                            for i in range(_prod(_array_dims(f.datatype)))
+                            if (node.id, "%s[%d]" % (f.name, i)) not in bound]
                 for k, _ in self._ref_pools(node, f):
-                    shape_work.append((node, k, f))
+                    shape_work.extend((node, k, f, r) for r in refs)
         while work:
             # M9a5: a state chain's writers (buffer inputs and streams are
             # shapes, G4d)
@@ -1625,6 +1974,7 @@ class TreeBuilder:
                 pid = self._node(play, tree.size, "%s%s$infer%d" % (
                     (node.path + ".") if node.path else "", f.name, len(nids)),
                     node.id, None, None, _loc(f), comp=[c.inst - k])
+                self._inst_for[pid] = k
                 tree.size += play.size
                 tree.nodes[pid].inferred_for = (node.id, f.name, j)
                 site = ScTraversalSite(id=len(tree.sites), owner=node.id, target=pid,
@@ -1657,7 +2007,7 @@ class TreeBuilder:
                 pf = {g.name: g for g in action_fields(play.dt, self.layouts.types)}
                 for d in c.needs:
                     # its own buffer inputs are fed through shapes
-                    shape_work.append((pn, c.inst, pf[d.field]))
+                    shape_work.append((pn, c.inst, pf[d.field], d.field))
                 if depth + 1 < MAX_DEPTH:
                     # M9a5c: a writer reading the current object
                     for g in pf.values():
@@ -1680,8 +2030,8 @@ class TreeBuilder:
                     lst.append((f.name, []))
                     by_ref[f.name] = lst[-1][1]
                 by_ref[f.name].append((k, nids))
-        for node, k, f in shape_work:
-            self._shape_nodes(node, k, f, site_of)
+        for node, k, f, ref in shape_work:
+            self._shape_nodes(node, k, f, site_of, ref)
         for n in tree.nodes[n0:]:
             if len(n.comp) > 1:
                 n.comp_slot = tree.size
@@ -1689,7 +2039,7 @@ class TreeBuilder:
                 tree.size += 1
         return tree.nodes[n0:]
 
-    def _shape_nodes(self, node, k, f, site_of) -> None:
+    def _shape_nodes(self, node, k, f, site_of, ref=None) -> None:
         """G4b (dv-solve scenario-shapes design 5.2): buffer input *f* of
         *node*, in instance *k*, is fed by an arrangement of shapes that bc
         solves when no completed object fits. Each viable shape that may
@@ -1709,7 +2059,8 @@ class TreeBuilder:
         tree = self.tree
         st = tree.shapes
         me = st.of(k, node.type_qname)
-        port = me.port(f.name) if me is not None else None
+        ref = ref or f.name
+        port = me.port(ref) if me is not None else None
         if port is None:
             return
         reach, seen, todo, multi = [], set(), [port], []
@@ -1736,15 +2087,16 @@ class TreeBuilder:
                     node.type_qname, ", ".join(sorted(set(multi)))), loc=_loc(f))
         nids = []
         # numbered across the consumer's instances (one call per instance)
-        j0 = sum(len(n) for _, n in (tree.stream_shapes.get((node.id, f.name))
-                                     or self._inferred.get((node.id, f.name)) or ()))
+        j0 = sum(len(n) for _, n in (tree.stream_shapes.get((node.id, ref))
+                                     or self._inferred.get((node.id, ref)) or ()))
         for j, sh in enumerate(reach, j0):
             play = self.layouts.get(sh.action)
             pid = self._node(play, tree.size, "%s%s$shape%d" % (
-                (node.path + ".") if node.path else "", f.name, j),
+                (node.path + ".") if node.path else "", ref, j),
                 node.id, None, None, _loc(f), comp=[sh.inst - k])
+            self._inst_for[pid] = k
             tree.size += play.size
-            tree.nodes[pid].inferred_for = (node.id, f.name, j)
+            tree.nodes[pid].inferred_for = (node.id, ref, j)
             site = ScTraversalSite(id=len(tree.sites), owner=node.id, target=pid,
                                    scope=site_of[node.id].scope)
             tree.sites.append(site)
@@ -1761,10 +2113,10 @@ class TreeBuilder:
                     rhs=E.ExprConstant(value=k)))], ScopeConstraintKind.INFER, pid, None,
                     "inference"))
         if nids and port.kind == STREAM:
-            tree.stream_shapes.setdefault((node.id, f.name), []).append((k, nids))
+            tree.stream_shapes.setdefault((node.id, ref), []).append((k, nids))
             self._needs_cone.add(node.id)       # its solve arranges
         elif nids:
-            self._inferred.setdefault((node.id, f.name), []).append((k, nids))
+            self._inferred.setdefault((node.id, ref), []).append((k, nids))
 
     def _binds(self, node, bound) -> None:
         """*node*'s ``bind`` statements, as equalities; adds each bound
@@ -1784,16 +2136,44 @@ class TreeBuilder:
                     if nid is not None and s < self.tree.nodes[nid].base \
                             + self.tree.nodes[nid].size:
                         leaf = self._lay[nid].own[s - self.tree.nodes[nid].base]
-                        refs.add((nid, leaf.path[0]))
+                        refs.add((nid, self._leaf_ref(nid, leaf)))
             if len(refs) != 2 or not cs:
                 raise UnsupportedConstructError(
                     "bind operands must be two flow-object references of "
                     "actions this activity traverses (11.9)", loc=_loc(b.stmt))
             cs = self._bind_buffer_leaves(cs, refs)
-            bound.update(refs)
+            # 4k4 (ACT-BIND.4): `bind i c.i` passes the compound's own
+            # input on to its child's; the compound's input is still
+            # its context's to bind, pick or infer
+            kinds = {r: getattr(self._ref_type(*r)[0], "kind", None) for r in refs}
+            bound.update(r for r in refs
+                         if not (r[0] == node.id
+                                 and all(k == FieldKind.Input for k in kinds.values())))
             self._bind_pairs.append(tuple(sorted(refs)))
             self._flow_cons.append((cs, ScopeConstraintKind.ACTIVITY, node.id,
                                     sbase + b.scope, "bind"))
+
+    def _leaf_ref(self, nid: int, leaf) -> str:
+        """The reference *leaf* of node *nid* belongs to: its field, or
+        the element ``x[1]`` of a flow-object array (4k3, FLOW.11)."""
+        f = next((g for g in action_fields(self._lay[nid].dt, self.layouts.types)
+                  if g.name == leaf.path[0]), None)
+        if f is not None and is_ref(f) and isinstance(f.datatype, DataTypeArray) \
+                and len(leaf.path) > 1:
+            return "%s[%s]" % (leaf.path[0], leaf.path[1])
+        return leaf.path[0]
+
+    def _ref_type(self, nid: int, ref: str):
+        """``(field, type)`` of reference *ref* (``x`` or ``x[1]``)."""
+        name = ref.partition("[")[0]
+        f = next((g for g in action_fields(self._lay[nid].dt, self.layouts.types)
+                  if g.name == name), None)
+        if f is None:
+            return None, None
+        dt = f.datatype
+        if name != ref and isinstance(dt, DataTypeArray):
+            dt = dt.element_type
+        return f, dt
 
     def _bind_buffer_leaves(self, cs, refs) -> list:
         """P1.6a: a bound buffer input is the producer's object. A non-rand
@@ -1802,9 +2182,8 @@ class TreeBuilder:
         node is solved, like a state input. Rand leaves stay equalities."""
         kind = {}
         for nid, name in refs:
-            f = next((g for g in action_fields(self._lay[nid].dt, self.layouts.types)
-                      if g.name == name), None)
-            fk = getattr(resolve(f.datatype, self.layouts.types), "flow_kind", None) \
+            f, dt = self._ref_type(nid, name)
+            fk = getattr(resolve(dt, self.layouts.types), "flow_kind", None) \
                 if f is not None else None
             if fk is None or fk.name != "BUFFER":
                 return cs
@@ -1827,13 +2206,27 @@ class TreeBuilder:
                 if nid is None or s >= self.tree.nodes[nid].base + self.tree.nodes[nid].size:
                     continue
                 leaf = self._lay[nid].own[s - self.tree.nodes[nid].base]
-                leaves[kind.get((nid, leaf.path[0]))] = (s, leaf)
+                leaves[kind.get((nid, self._leaf_ref(nid, leaf)))] = (s, leaf)
             inp, outp = leaves.get(FieldKind.Input), leaves.get(FieldKind.Output)
             if len(sl) == 2 and inp and outp and not inp[1].rand and not outp[1].rand:
                 self._live_from[inp[0]] = outp[0]
                 continue
             out.append(c)
         return out
+
+    def _cov_pools(self, node, f, ref: str, dt, elem: Optional[int] = None) -> None:
+        """5b3: the pool path output or claim *ref* of *node* uses in each
+        component instance it may run in, when its object type has
+        covergroups: a per_instance one is collected per pool (LRM 18.7.1)."""
+        if not getattr(resolve(dt, self.layouts.types), "covergroups", None):
+            return
+        out = []
+        for k, p in self._ref_pools(node, f, strict=False, elem=elem):
+            root, path = self.table.insts[0][0], self.table.insts[p.inst][1]
+            out.append((k, ".".join([root.rpartition("::")[2]]
+                                    + ([path] if path else []) + [p.name])))
+        if out:
+            node.cov_pools[ref] = out
 
     def _flow_tail(self, outputs, flow_refs, bound) -> None:
         """Stream pairs, the plan's flow binds, and the buffer outputs a
@@ -1850,15 +2243,31 @@ class TreeBuilder:
         tree.flow_binds.extend(self._stream_pairs)
         # An output is kept for picking only in a pool something picks from.
         picked = {pid for n in tree.nodes for pk in n.picks for _, pid in pk.pools}
-        for node, f, leaves in outputs:
-            pools = self._ref_pools(node, f, strict=False)
+        for node, f, leaves, ref, dt, *ix in outputs:
+            pools = self._ref_pools(node, f, strict=False, elem=ix[0] if ix else None)
             if not pools or not any(self._pool_ids.get(p) in picked for _, p in pools):
                 continue
-            pids = [(k, self._pool(p, "buffer", f.datatype)) for k, p in pools]
+            pids = [(k, self._pool(p, "buffer", dt)) for k, p in pools]
             pool = self.tree.pools[pids[0][1]]
             by_name = {leaf.name[len(f.name) + 1:]: slot for slot, leaf in leaves}
             node.buffer_writes.append(ScStateWrite(
-                ref=f.name, src=[by_name[n] for n in pool.leaves], pools=pids))
+                ref=ref, src=[by_name[n] for n in pool.leaves], pools=pids))
+
+    def _ref_elems(self, node, f, leaves) -> list:
+        """``(ref, element type, leaves, index)`` per element of flow-object array
+        *f*; each element's leaves are renamed as if *f* were one object
+        (``x.0.v`` -> ``x.v``), like an array claim's (:meth:`_claims`)."""
+        dt = f.datatype
+        if isinstance(dt.element_type, DataTypeArray):
+            raise UnsupportedConstructError(
+                "multi-dimensional flow-object array %r of %r: not supported "
+                "yet" % (f.name, node.type_qname), loc=_loc(f))
+        elems: Dict[str, list] = {}
+        for s, leaf in leaves:
+            elems.setdefault(leaf.path[1], []).append(
+                (s, leaf._replace(path=leaf.path[:1] + leaf.path[2:])))
+        return [("%s[%s]" % (f.name, i), dt.element_type, el, int(i))
+                for i, el in sorted(elems.items(), key=lambda e: int(e[0]))]
 
     def _stream_refs(self, nodes) -> list:
         """The ``(node, field, leaves)`` of each stream reference of *nodes*."""
@@ -1899,6 +2308,17 @@ class TreeBuilder:
                 # G4c: no partner in the activity at any of its traversals,
                 # so each is partnered through shapes at its solve
                 scopes = scopes[:1]
+            if not scopes:
+                # 4p: the root itself (an auto-export, often one that only
+                # serves as an inferred partner): nothing can start with it,
+                # so this entry is refused at its first solve and the
+                # others still lower
+                tree.flow_problems.append(FlowProblem(
+                    "stream", "%s: an action with a stream reference cannot "
+                    "run as the root action; its partner must start together "
+                    "with it in a parallel or schedule block (LRM 13.2 c)"
+                    % where, loc=_loc(f) or _loc(self._lay[node.id].dt)))
+                continue
             if len(scopes) != 1:
                 # M9a6 infers a partner for an action traversed once only
                 raise UnsupportedConstructError(
@@ -2002,10 +2422,12 @@ class TreeBuilder:
                     else ConstraintImplies(antecedent=eo, body=[ConstraintExpr(expr=ni)]))
         return cs
 
-    def _ref_pools(self, node, f, strict: bool = True) -> List[Tuple[int, Any]]:
+    def _ref_pools(self, node, f, strict: bool = True,
+                   elem: Optional[int] = None) -> List[Tuple[int, Any]]:
         """``(instance, pool)`` for each component instance *node* may run
         in: the pool reference *f* then uses (LRM 12.3). Not *strict*: an
-        empty list where a pool is missing."""
+        empty list where a pool is missing. With *elem*, the pool of that
+        element of array *f*, which a bind may name alone (4k2c, Ex 116)."""
         if self.table is None and not strict:
             return []
         if self.table is None:
@@ -2014,13 +2436,20 @@ class TreeBuilder:
                 "tree to find one in" % (f.name, node.type_qname), loc=_loc(f))
         out = []
         for k in self._instances(node.id):
-            p = self.table.pool_of(k, node.type_qname, f)
+            if elem is None and self.table.elem_bound(k, node.type_qname, f):
+                raise UnsupportedConstructError(
+                    "reference array %r of %r has its elements bound to pools "
+                    "one by one; not supported yet" % (f.name, node.type_qname),
+                    loc=_loc(f) or _loc(self.layouts.types.get(node.type_qname)))
+            p = self.table.pool_of(k, node.type_qname, f, elem=elem)
             if p is None and not strict:
                 return []
             if p is None:
                 raise UnsupportedConstructError(
                     "reference %r of %r is bound to no pool in component "
-                    "instance %r (12.3)" % (f.name, node.type_qname,
+                    "instance %r (12.3)" % (f.name if elem is None
+                                            else "%s[%d]" % (f.name, elem),
+                                            node.type_qname,
                                             self.table.insts[k][1] or "<root>"),
                     loc=_loc(f))
             out.append((k, p))
@@ -2079,18 +2508,20 @@ class TreeBuilder:
         self._needs_cone.add(0)
         return pid
 
-    def _state(self, node, f, leaves) -> None:
+    def _state(self, node, f, leaves, ref=None, dt=None, elem=None) -> None:
         """A state input reads its pool's current object, pinned when its
         node is solved; a state output is not the initial object, and is
-        copied into the current object when its node completes (12.5)."""
-        pools = self._ref_pools(node, f)
+        copied into the current object when its node completes (12.5).
+        *ref*, *dt* and *elem* name one element of an array *f* (4k2b)."""
+        ref, dt = ref or f.name, dt or f.datatype
+        pools = self._ref_pools(node, f, elem=elem)
         distinct = {p for _, p in pools}
         if len(distinct) != 1:
             raise UnsupportedConstructError(
                 "state reference %r of %r reaches a different pool in each "
                 "component instance it may run in; not supported yet"
                 % (f.name, node.type_qname), loc=_loc(f))
-        pid = self._pool(next(iter(distinct)), "state", f.datatype)
+        pid = self._pool(next(iter(distinct)), "state", dt)
         pool = self.tree.pools[pid]
         by_name = {leaf.name[len(f.name) + 1:]: slot for slot, leaf in leaves}
         if f.kind == FieldKind.Input:
@@ -2107,44 +2538,42 @@ class TreeBuilder:
             # `prev` (13.3): the pool's current object when the node is
             # solved, read like a state input.
             dom_of = {leaf.name[len(f.name) + 1:]: leaf for _, leaf in leaves}
-            prev = self._prev.setdefault((node.id, f.name), {})
+            prev = self._prev.setdefault((node.id, ref), {})
             for name, cur in zip(pool.leaves, pool.slots):
                 dom = leaf_domain(dom_of[name], self.layouts.types)
                 aux = self._new_aux(node.id)
                 prev[name] = aux
                 self._aux_vars.setdefault(node.id, []).append(ScScopeVar(
-                    name="%s%s.prev.%s" % (node.path + "." if node.path else "", f.name, name),
+                    name="%s%s.prev.%s" % (node.path + "." if node.path else "", ref, name),
                     node=node.id, slot=aux, width=dom.width, signed=dom.signed,
                     rand=False, live_from=cur))
             self._state_reads.append((node.id, pid, {
                 cur: prev[name] for name, cur in zip(pool.leaves, pool.slots)}))
             node.state_writes.append(ScStateWrite(
-                ref=f.name, src=[by_name[n] for n in pool.leaves],
+                ref=ref, src=[by_name[n] for n in pool.leaves],
                 pools=[(k, pid) for k, _ in pools]))
         self._needs_cone.add(node.id)
 
-    def _pick(self, node, f, leaves) -> None:
+    def _pick(self, node, f, leaves, ref=None, dt=None, elem=None) -> None:
         """A buffer input no ``bind`` connects is one of the objects its
         pool already holds (B5d): its leaves, and the pool it is picked
         from, are free until its node is solved, when the activation tries
-        the pool's completed objects in a seeded order (D-B5)."""
-        if node.picks:
-            raise UnsupportedConstructError(
-                "%r has two buffer inputs bound to no output; picking more "
-                "than one is not supported yet" % node.type_qname, loc=_loc(f))
-        pools = self._ref_pools(node, f)
-        pids = [(k, self._pool(p, "buffer", f.datatype)) for k, p in pools]
+        the pool's completed objects in a seeded order (D-B5). *ref* and
+        *dt* (and *elem*, its index) name one element of an array *f* (4k2b)."""
+        ref, dt = ref or f.name, dt or f.datatype
+        pools = self._ref_pools(node, f, elem=elem)
+        pids = [(k, self._pool(p, "buffer", dt)) for k, p in pools]
         pool = self.tree.pools[pids[0][1]]
         by_name = {leaf.name[len(f.name) + 1:]: slot for slot, leaf in leaves}
         sel = self._new_aux(node.id)
         idx = len(node.picks)
-        node.picks.append(ScBufferPick(ref=f.name, slots=[by_name[n] for n in pool.leaves],
+        node.picks.append(ScBufferPick(ref=ref, slots=[by_name[n] for n in pool.leaves],
                                        sel_slot=sel, pools=pids,
-                                       infer_nodes=self._inferred.get((node.id, f.name), [])))
+                                       infer_nodes=self._inferred.get((node.id, ref), [])))
         for slot in by_name.values():
             self._pick_of[slot] = idx
         self._aux_vars.setdefault(node.id, []).append(ScScopeVar(
-            name="%s%s$pool" % ((node.path + ".") if node.path else "", f.name),
+            name="%s%s$pool" % ((node.path + ".") if node.path else "", ref),
             node=node.id, slot=sel, width=32, rand=True, pick=idx))
         comp = self._comp_expr(*self._comp_of(node.id))
         ref = E.ExprRefField(base=E.TypeExprRefSelf(), index=sel)
@@ -2318,6 +2747,9 @@ class TreeBuilder:
             # output holds too (the cut report tells them apart); not one
             # over `prev`, which ties the object to the one before it
             refs = {f.name for f in action_fields(lay.dt, self.layouts.types) if is_ref(f)}
+            flow_in = {s for f in action_fields(lay.dt, self.layouts.types)
+                       if is_ref(f) and f.kind == FieldKind.Input
+                       for _, s, _ in self._leaves_under(node.id, (f.name,), dict(lay.fields))}
             for prefix, fn in constraint_sites(type_constraints(lay.dt, self.layouts.types), lay.dt,
                                                self.layouts.types):
                 for st in getattr(fn, "body", []) or []:
@@ -2344,7 +2776,10 @@ class TreeBuilder:
                     # then shallower, then later wins. At one node, the
                     # type's softs rank below its activity constraints',
                     # and those below its `with` blocks' (TYPE < ACTIVITY < WITH).
-                    softs.extend(((-depth, 0, -len(prefix), seq), c) for c in cs
+                    # A flow input's soft ranks below every other: the
+                    # object's producer, which solves it first, wins (CS.45).
+                    softs.extend(((0 if flow_in.intersection(self._slots(c)) else 1,
+                                   -depth, 0, -len(prefix), seq), c) for c in cs
                                  if isinstance(c, ConstraintSoft))
                     add(cs, ScopeConstraintKind.TYPE, node.id,
                         cause="object" if prefix and prefix[0] in refs
@@ -2362,7 +2797,7 @@ class TreeBuilder:
                 for e in ac.stmt.constraints:
                     seq += 1
                     cs = expr_to_constraints(subst_names(e, ac.consts), r, soft=True)
-                    softs.extend(((-depth, 1, 0, seq), c) for c in cs
+                    softs.extend(((1, -depth, 1, 0, seq), c) for c in cs
                                  if isinstance(c, ConstraintSoft))
                     add(cs, ScopeConstraintKind.ACTIVITY, node.id, scope=sbase + ac.scope)
         # A default, or a disable, that another node wrote changes what this
@@ -2398,7 +2833,7 @@ class TreeBuilder:
                         c.loc = e.loc
                 # Written in the owner's activity: above the traversed
                 # action's type (one level down) and the owner's own.
-                softs.extend(((-depth, 2, 0, seq), c) for c in cs
+                softs.extend(((1, -depth, 2, 0, seq), c) for c in cs
                              if isinstance(c, ConstraintSoft))
                 add(cs, ScopeConstraintKind.WITH, site.owner, site=site.id)
         for rank, (_, c) in enumerate(sorted(softs, key=lambda kc: kc[0])):

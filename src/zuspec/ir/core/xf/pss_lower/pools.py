@@ -23,11 +23,17 @@ errors, as is binding a reference to a pool of another type (g).
 from __future__ import annotations
 
 import dataclasses as dc
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from ...data_type import DataTypeArray
+from ...data_type import DataTypeArray, FlowKind
 from ..validate import UnsupportedConstructError
 from .layout import resolve
+
+#: an open range in a bind path, ``arr[2:]`` (12.3 b, LRM Ex 131)
+_OPEN = re.compile(r"^(\w+)\[(\d+):\]$")
+#: one element of an action's reference array, ``gfx_state[0]`` (LRM Ex 116)
+_ELEM = re.compile(r"^(\w+)\[(\d+)\]$")
 
 
 def _loc(n):
@@ -40,10 +46,14 @@ class PoolInst:
     inst: int          # the component instance declaring it
     name: str
     decl: Any = dc.field(compare=False, hash=False)     # ir.Pool
+    resource: bool = dc.field(default=False, compare=False, hash=False)
 
     @property
     def size(self) -> Optional[int]:
-        return getattr(self.decl, "capacity", None)
+        """The declared size; None is unbounded, except that a resource pool
+        with no size holds one instance (12.4)."""
+        n = getattr(self.decl, "capacity", None)
+        return 1 if n is None and self.resource else n
 
     def __str__(self) -> str:
         return "%s@%d" % (self.name, self.inst)
@@ -93,14 +103,22 @@ class PoolTable:
 
     def _under_all(self, base: int, rel: List[str]) -> List[int]:
         """The instances *rel* names from instance *base*. A component
-        array named without brackets is every element of it (12.3 b)."""
+        array named without brackets is every element of it (12.3 b); an
+        open range, recorded ``arr[k:]``, is its elements from *k* on."""
         path = self.insts[base][1]
         prefixes = [path] if path else [""]
         for part in rel:
             nxt = []
             for pre in prefixes:
                 full = "%s.%s" % (pre, part) if pre else part
-                if full in self._by_path:
+                m = _OPEN.match(full.rsplit(".", 1)[-1])
+                if m is not None:
+                    arr = full[:len(full) - len(m.group(0))] + m.group(1)
+                    i = int(m.group(2))
+                    while "%s[%d]" % (arr, i) in self._by_path:
+                        nxt.append("%s[%d]" % (arr, i))
+                        i += 1
+                elif full in self._by_path:
                     nxt.append(full)
                 else:
                     i = 0
@@ -118,7 +136,9 @@ class PoolTable:
         out = []
         for dt in self.comps.chain(self.insts[inst][0]):
             for p in getattr(dt, "pools", []) or []:
-                out.append(PoolInst(inst, p.name, p))
+                t = PoolInst(inst, p.name, p)
+                kind = getattr(self._pool_type(t), "flow_kind", None)
+                out.append(dc.replace(t, resource=kind == FlowKind.RESOURCE))
         return out
 
     def _pool(self, inst: int, path: List[str], loc) -> PoolInst:
@@ -162,16 +182,35 @@ class PoolTable:
             for b in getattr(dt, "pool_binds", []) or []:
                 yield b
 
-    def pool_of(self, inst: int, action: str, field: Any) -> Optional[PoolInst]:
+    def pool_of(self, inst: int, action: str, field: Any,
+                elem: Optional[int] = None) -> Optional[PoolInst]:
         """The pool reference *field* of an action of type *action* uses when
         the action runs in component instance *inst*; None if no bind
-        reaches it."""
-        key = (inst, action, field.name)
+        reaches it. With *elem*, the pool of that element of a reference
+        array, which a bind may name alone (``a.gfx_state[0]``, LRM Ex 116);
+        without, such element binds are not seen (see ``elem_bound``)."""
+        key = (inst, action, field.name, elem)
         if key not in self._memo:
-            self._memo[key] = self._resolve(inst, action, field)
+            self._memo[key] = self._resolve(inst, action, field, elem)
         return self._memo[key]
 
-    def _resolve(self, inst: int, action: str, field: Any) -> Optional[PoolInst]:
+    def elem_bound(self, inst: int, action: str, field: Any) -> bool:
+        """True if a bind reaching instance *inst* names one element of
+        reference array *field* of *action* (``a.gfx_state[0]``)."""
+        simple = action.rsplit("::", 1)[-1]
+        for top in self._ancestors(inst):
+            for b in self._binds(top):
+                for fp in b.field_paths:
+                    parts = fp.split(".")
+                    m = _ELEM.match(parts[-1])
+                    if (m is not None and m.group(1) == field.name
+                            and len(parts) >= 2 and parts[-2] == simple
+                            and inst in self._under_all(top, parts[:-2])):
+                        return True
+        return False
+
+    def _resolve(self, inst: int, action: str, field: Any,
+                 elem: Optional[int] = None) -> Optional[PoolInst]:
         simple = action.rsplit("::", 1)[-1]
         explicit: Optional[Tuple[int, PoolInst]] = None
         default: Optional[Tuple[int, PoolInst]] = None
@@ -188,7 +227,10 @@ class PoolTable:
                         if any(self._in_subtree(inst, sub)
                                for sub in self._under_all(top, parts[:-1])):
                             hits.append(False)
-                    elif (len(parts) >= 2 and parts[-1] == field.name
+                    elif (len(parts) >= 2
+                          and (parts[-1] == field.name or (
+                              elem is not None
+                              and parts[-1] == "%s[%d]" % (field.name, elem)))
                           and parts[-2] == simple
                           and inst in self._under_all(top, parts[:-2])):
                         hits.append(True)
