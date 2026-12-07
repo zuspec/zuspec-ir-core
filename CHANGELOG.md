@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.0 — scenario shapes and flow cones
+
+### Added (PSS lowering)
+- **Scenario shapes** (`xf/pss_lower/shapes.py`, G4a-G4d): a shape per inferable action type and component instance, projected onto its ports, with the static filter as a least fixpoint and no depth cap. The action tree adds one hidden node per shape that may take part (`ScBufferPick.infer_nodes`, `tree.stream_shapes`); buffer producers and stream partners are inferred only through shapes. Shape nodes carry their state inputs and bound inputs.
+- **Flow cones:** linear cone lowering; state chains tie producer to consumer in one cone (flow ties); the cut report says what merged each cone, how it scales, and lists inexact flow cuts.
+- **`FlowOrder`**, with a sibling fast path and memoized lowering.
+- **Lowering of more constructs:** array flow refs, named sub-activities, inheritance, PSS 3.1 constructs, blocked `if` branches; `foreach` over a handle array visits each element.
+- **IR for `run()` lowering** in `proc_block` and `data_type`.
+
 ## 0.4.0 — results as IR; PSS lowering for flow, resources and the pssvm
 
 ### Added (PSS lowering and IR)
