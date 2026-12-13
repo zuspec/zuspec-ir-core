@@ -101,6 +101,11 @@ class ScCoroutine(Base):
             (``b1.x``, ``bs[1].s.f``, ``#0.val``), slots relative to the
             action's base. A traversed child's attributes are read through
             it (``self.b1.x`` after ``b1;``). Empty without an action tree.
+        paths:
+            A handle's name through the named sub-activities it is in
+            (11.8.3) -> its node's key, the prefix of its slots' names in
+            ``subtree``: ``L.p`` -> ``p``, ``R[1].p`` -> ``p@1`` (replicate
+            P3.1). Only the paths whose name differs from the key.
 
     Activity statements carry the local index of the activity block they
     open (``scope``, ``then_scope``/``else_scope``): an index into the
@@ -117,6 +122,7 @@ class ScCoroutine(Base):
     pending_constraints: List['Function'] = dc.field(default_factory=list)
     fields: List['ScField'] = dc.field(default_factory=list)
     subtree: List['ScField'] = dc.field(default_factory=list)
+    paths: Dict[str, str] = dc.field(default_factory=dict)
 
     def accept(self, v: 'Visitor') -> None:
         v.visitScCoroutine(self)
@@ -228,6 +234,9 @@ class ScLoop(ScStmt):
     collection: Optional['Expr'] = dc.field(default=None)
     body: List[ScStmt] = dc.field(default_factory=list)
     scope: Optional[int] = dc.field(default=None)
+    #: The source construct of a counted loop ("repeat" or "replicate"), for
+    #: diagnostics such as a negative count at run time (LRM 11.5.1.1 a).
+    construct: str = dc.field(default="repeat")
 
     def accept(self, v: 'Visitor') -> None:
         v.visitScLoop(self)
