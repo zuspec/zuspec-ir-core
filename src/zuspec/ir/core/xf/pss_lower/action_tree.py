@@ -84,6 +84,267 @@ def _runs_once(s) -> bool:
             and isinstance(count.value, int) and count.value > 0)
 
 
+#: ``ScNodeArray.count_kind`` (replicate design §3.2): a constant; a count
+#: with a capacity that reads a rand attribute (SOLVED) or none (KNOWN); or
+#: a count with no capacity (UNBOUNDED).
+CONST, SOLVED, KNOWN, UNBOUNDED = "const", "solved", "known", "unbounded"
+#: The largest capacity a non-constant count may get (design D5): a bound
+#: above it is no bound.
+CAPACITY_MAX = 64
+#: ``ScNodeArray.realization`` (§3.3): one node per copy, or one reused node;
+#: or one node per copy up to the capacity, copy k run only when k < count
+#: (BOUNDED, §3.7).
+UNROLL, LOOP, BOUNDED = "unroll", "loop", "bounded"
+
+
+def _has_guard(c, count, k) -> bool:
+    """Does constraint *c* contain ``count > k`` (the guard that copy k of
+    a BOUNDED label array exists)?"""
+    if (isinstance(c, E.ExprBin) and c.op == E.BinOp.Gt and c.lhs == count
+            and isinstance(c.rhs, E.ExprConstant) and c.rhs.value == k):
+        return True
+    if dc.is_dataclass(c) and not isinstance(c, type):
+        for f in dc.fields(c):
+            v = getattr(c, f.name)
+            for y in (v if isinstance(v, list) else [v]):
+                if dc.is_dataclass(y) and _has_guard(y, count, k):
+                    return True
+    return False
+
+
+@dc.dataclass
+class ScNodeArray:
+    """The one record of a ``replicate`` site (replicate design §3.2): every
+    consumer (the walker, the lowering) reads its realization from here
+    rather than re-testing the statement."""
+    site: Any                                   # the ActivityReplicate
+    count: Any                                  # the count expression
+    count_kind: str                             # CONST | SOLVED | KNOWN | UNBOUNDED
+    capacity: Optional[int]                     # n for CONST; an upper bound; or None
+    realization: str                            # UNROLL | LOOP | BOUNDED
+    coupling: Tuple[str, ...] = ()              # why it is coupled, or ()
+    floor: int = 0                              # a lower bound of the count
+
+    @property
+    def const(self) -> Optional[int]:
+        return self.capacity if self.count_kind == CONST else None
+
+    @property
+    def copies(self) -> Optional[int]:
+        """How many copies are laid out: the count (UNROLL) or the
+        capacity (BOUNDED); None for LOOP."""
+        return self.capacity if self.realization in (UNROLL, BOUNDED) else None
+
+
+def _path(e) -> Optional[Tuple[str, ...]]:
+    """``self.a.b`` -> ``("a", "b")``; anything else None."""
+    out: List[str] = []
+    while isinstance(e, E.ExprAttribute):
+        out.append(e.attr)
+        e = e.value
+    return tuple(reversed(out)) if out and isinstance(e, E.TypeExprRefSelf) else None
+
+
+def _int(e) -> Optional[int]:
+    if isinstance(e, E.ExprConstant) and isinstance(e.value, int) \
+            and not isinstance(e.value, bool):
+        return e.value
+    return None
+
+
+def _leaf_bounds(leaves, constraints, types) -> Dict[Tuple[str, ...], list]:
+    """``path -> [lo, hi, rand]`` for each scalar leaf: its declared range,
+    narrowed by the unary constraints in *constraints* (``self.n < 4``,
+    ``self.n in [2..4]``, and their ``&&``) that hold unconditionally."""
+    out: Dict[Tuple[str, ...], list] = {}
+    for leaf in leaves or []:
+        try:
+            d = leaf_domain(leaf, types)
+        except UnsupportedConstructError:
+            continue
+        if d.runs:
+            lo, hi = d.runs[0][0], d.runs[-1][1]
+        elif d.signed:
+            lo, hi = -(1 << (d.width - 1)), (1 << (d.width - 1)) - 1
+        else:
+            lo, hi = 0, (1 << d.width) - 1
+        out[tuple(leaf.path)] = [lo, hi, bool(leaf.rand)]
+
+    def narrow(p, lo=None, hi=None):
+        b = out.get(p)
+        if b is None:
+            return
+        if lo is not None:
+            b[0] = max(b[0], lo)
+        if hi is not None:
+            b[1] = min(b[1], hi)
+
+    flip = {"Lt": "Gt", "LtE": "GtE", "Gt": "Lt", "GtE": "LtE", "Eq": "Eq"}
+
+    def visit(e):
+        if isinstance(e, E.ExprBin):
+            op = getattr(e.op, "name", None)
+            if op == "And":
+                visit(e.lhs), visit(e.rhs)
+                return
+            p, v = _path(e.lhs), _int(e.rhs)
+            if p is None or v is None:
+                p, v, op = _path(e.rhs), _int(e.lhs), flip.get(op)
+            if p is None or v is None:
+                return
+            if op == "Lt":
+                narrow(p, hi=v - 1)
+            elif op == "LtE":
+                narrow(p, hi=v)
+            elif op == "Gt":
+                narrow(p, lo=v + 1)
+            elif op == "GtE":
+                narrow(p, lo=v)
+            elif op == "Eq":
+                narrow(p, v, v)
+        elif isinstance(e, getattr(E, "ExprIn", ())) and \
+                isinstance(getattr(e, "container", None), E.ExprRangeList):
+            p = _path(e.value)
+            bounds = []
+            for r in e.container.ranges:
+                lo = _int(r.lower)
+                hi = lo if r.upper is None else _int(r.upper)
+                if lo is None or hi is None:
+                    return
+                bounds.append((lo, hi))
+            if p is not None and bounds:
+                narrow(p, min(b[0] for b in bounds), max(b[1] for b in bounds))
+
+    for fn in constraints or []:
+        for st in getattr(fn, "body", None) or []:
+            if isinstance(st, (ConstraintImplies, ConstraintSoft)):
+                continue
+            e = getattr(st, "expr", None)
+            if e is not None:
+                visit(e)
+    return out
+
+
+def count_capacity(count, leaves, constraints=None, types=None,
+                   cap_max: int = CAPACITY_MAX) -> Tuple[Optional[int], bool]:
+    """``(capacity, rand)`` of non-constant replicate count *count* (design
+    §3.2 "Capacity"): the largest value it can take, from the declared
+    ranges of the attributes it reads (*leaves*, the action's
+    ``layout.Leaf`` list) narrowed by *constraints*, through ``+ - *``;
+    None when unknown or above *cap_max*. *rand*: it reads a rand
+    attribute."""
+    r, rand = _count_interval(count, leaves, constraints, types)
+    if r is None or r[1] > cap_max:
+        return None, rand
+    return max(0, r[1]), rand
+
+
+def count_floor(count, leaves, constraints=None, types=None) -> int:
+    """A lower bound (>= 0) of replicate count *count*, as for
+    `count_capacity`; 0 when unknown."""
+    r, _ = _count_interval(count, leaves, constraints, types)
+    return max(0, r[0]) if r is not None else 0
+
+
+def _count_interval(count, leaves, constraints, types):
+    """``((lo, hi) or None, rand)`` of *count* (see `count_capacity`)."""
+    bounds = _leaf_bounds(leaves, constraints, types)
+    rand = [False]
+
+    def iv(e) -> Optional[Tuple[int, int]]:
+        v = _int(e)
+        if v is not None:
+            return v, v
+        p = _path(e)
+        if p is not None:
+            b = bounds.get(p)
+            if b is None or b[0] > b[1]:
+                return None
+            rand[0] = rand[0] or b[2]
+            return b[0], b[1]
+        if isinstance(e, E.ExprBin):
+            op = getattr(e.op, "name", None)
+            a, b = iv(e.lhs), iv(e.rhs)
+            if a is None or b is None:
+                return None
+            if op == "Add":
+                return a[0] + b[0], a[1] + b[1]
+            if op == "Sub":
+                return a[0] - b[1], a[1] - b[0]
+            if op == "Mult":
+                ps = [x * y for x in a for y in b]
+                return min(ps), max(ps)
+        return None
+
+    return iv(count), rand[0]
+
+
+def node_array(s, branches_of: Optional[str] = None, leaves=None,
+               constraints=None, types=None) -> ScNodeArray:
+    """Classify replicate *s*. With an iteration label (``R[]``) each copy
+    has its own nodes: UNROLL for a constant count, BOUNDED (``capacity``
+    copies, copy k run when k < count) for a count with a capacity; else
+    the copies share one reused node (LOOP). A coupled unlabeled site was
+    already rewritten by `_unroll_coupled_loops`.
+
+    A non-constant count gets a capacity (`count_capacity`) from *leaves*
+    and *constraints*, its action's slots and constraint blocks, when given.
+
+    *branches_of* (``"select"``, ``"parallel"``, ``"schedule"``): *s* sits
+    directly inside one, so its copies become that statement's branches
+    (UNROLL, coupled by it), which needs a constant count."""
+    count = s.count
+    if isinstance(count, E.ExprConstant) and isinstance(count.value, int):
+        kind, cap = CONST, count.value
+    else:
+        cap, rand = (count_capacity(count, leaves, constraints, types)
+                     if leaves is not None else (None, False))
+        kind = UNBOUNDED if cap is None else (SOLVED if rand else KNOWN)
+    floor = (min(cap, count_floor(count, leaves, constraints, types))
+             if kind in (SOLVED, KNOWN) else 0)
+    if branches_of is not None:
+        if kind != CONST:
+            raise UnsupportedConstructError(
+                "replicate directly inside %s expands into one branch per "
+                "copy, so its count must be a constant" % branches_of,
+                loc=_loc(s))
+        return ScNodeArray(s, count, kind, cap, UNROLL, (branches_of,))
+    if s.label is not None:
+        if kind in (SOLVED, KNOWN):
+            return ScNodeArray(s, count, kind, cap, BOUNDED, ("label",), floor)
+        if kind != CONST:
+            raise _cap_refusal(s, "its iteration label (%s[]) gives each copy "
+                               "its own nodes" % s.label)
+        return ScNodeArray(s, count, kind, cap, UNROLL, ("label",))
+    return ScNodeArray(s, count, kind, cap, LOOP, (), floor)
+
+
+def _count_text(e) -> str:
+    """Source-like text of replicate count *e*, for messages."""
+    v = _int(e)
+    if v is not None:
+        return str(v)
+    p = _path(e)
+    if p is not None:
+        return ".".join(p)
+    if isinstance(e, E.ExprRefLocal):
+        return e.name
+    ops = {"Add": "+", "Sub": "-", "Mult": "*", "Div": "/"}
+    if isinstance(e, E.ExprBin) and getattr(e.op, "name", None) in ops:
+        return "%s %s %s" % (_count_text(e.lhs), ops[e.op.name], _count_text(e.rhs))
+    return "<expression>"
+
+
+def _cap_refusal(s, reason: str, cap_max: int = CAPACITY_MAX):
+    """E-cap (design §4): replicate *s* needs a capacity it has not got."""
+    line = getattr(_loc(s), "line", None)
+    where = " at line %d" % line if line else ""
+    return UnsupportedConstructError(
+        "replicate%s needs a bounded count because %s; its count '%s' has no "
+        "upper bound below %d (constrain its domain, e.g. rand int in [0..8])"
+        % (where, reason, _count_text(s.count), cap_max), loc=_loc(s))
+
+
 def _reads_prev(*xs) -> bool:
     """Whether a constraint of action or state type *xs* (the last item
     is the type table) reads a state object's ``prev`` (13.3)."""
@@ -173,6 +434,7 @@ class TypeLayout:
     qname: str
     dt: Any
     own: list                                   # layout.Leaf, slot order
+    types: Any = None                           # the type table
     decls: List[_Decl] = dc.field(default_factory=list)
     sites: List[_Site] = dc.field(default_factory=list)
     constraints: List[_Constraint] = dc.field(default_factory=list)
@@ -183,12 +445,27 @@ class TypeLayout:
     #: (id(block), part) -> local scope index, for the scenario pass to mark
     #: the statements that open each block (``ScSeq.scope``, ...)
     scope_of: Dict[Tuple[int, Any], int] = dc.field(default_factory=dict)
+    #: P5.7: guarded copies of a bounded replicate that are branches of a
+    #: parallel: ``(parallel scope, then scope, else scope, replicate id,
+    #: count, k)``, scopes local to the layout
+    copy_guards: List[Tuple[int, int, int, int, Any, int]] = dc.field(default_factory=list)
     #: SELECT_BRANCH local scope -> its select's first branch scope (bug 26:
     #: which branches are alternatives of one select)
     select_of: Dict[int, int] = dc.field(default_factory=dict)
     #: handle array -> its sizes, outermost first, when it has more than one
     #: dimension (PSS 3.1 ``A a[3][2]``); a traversal's index is row-major
     dims: Dict[str, Tuple[int, ...]] = dc.field(default_factory=dict)
+    #: id(ActivityReplicate) -> its ScNodeArray, one per site
+    node_arrays: Dict[int, ScNodeArray] = dc.field(default_factory=dict)
+
+    def node_array(self, s) -> ScNodeArray:
+        """The record of replicate site *s*, made on first use."""
+        rec = self.node_arrays.get(id(s))
+        if rec is None or rec.site is not s:
+            rec = self.node_arrays[id(s)] = node_array(
+                s, leaves=self.own,
+                constraints=type_constraints(self.dt, self.types), types=self.types)
+        return rec
 
     def elem_key(self, base: str, handle: str, flat: int) -> str:
         """The node key of element *flat* (row-major) of handle array
@@ -296,7 +573,7 @@ class Layouts:
 
     def _build(self, qname: str) -> TypeLayout:
         dt = self.types[qname]
-        lay = TypeLayout(qname=qname, dt=dt,
+        lay = TypeLayout(qname=qname, dt=dt, types=self.types,
                          own=object_layout(action_fields(dt, self.types), self.types))
         for f in action_fields(dt, self.types):
             tq = self.handle_type(f)
@@ -328,8 +605,10 @@ class Layouts:
                 outer = {f.name: f.datatype.size for f in action_fields(dt, self.types)
                          if f.name in sizes}
                 _pick_elements(stmts, sizes, {}, outer)
-                if not isinstance(act, ActivitySequenceBlock):
-                    dt.activity_ir = stmts[0]
+            _expand_bounded_branches(stmts, lay.node_array)
+            _unroll_coupled_loops(stmts, lambda r: lay.node_array(r).capacity)
+            if not isinstance(act, ActivitySequenceBlock):
+                dt.activity_ir = stmts[0]
             w = _Walker(self, lay)
             w.sched_cons = scheduling_constraints(stmts)
             top = w.walk(stmts, "", [dict(lay.fields)], 0)
@@ -497,6 +776,15 @@ def _pick_elements(stmts, sizes: Dict[str, int], counts: Dict[str, int],
                     c[s.index_var] = s.count.value
             _pick_elements(s.body, sizes, c, outer)
             continue
+        if isinstance(s, ActivityReplicate):
+            _check_replicate_elements(s, sizes)
+            c = dict(counts)
+            if s.index_var:
+                c.pop(s.index_var, None)
+                if isinstance(s.count, E.ExprConstant) and isinstance(s.count.value, int):
+                    c[s.index_var] = s.count.value
+            _pick_elements(s.body, sizes, c, outer)
+            continue
         for attr in ("stmts", "body", "if_body", "else_body"):
             sub = getattr(s, attr, None)
             if isinstance(sub, list):
@@ -505,6 +793,296 @@ def _pick_elements(stmts, sizes: Dict[str, int], counts: Dict[str, int],
             _pick_elements(getattr(br, "body", None) or [], sizes, counts, outer)
         for case in getattr(s, "cases", None) or []:
             _pick_elements(case.body, sizes, counts, outer)
+
+
+def _self_roots(x, out: set) -> set:
+    """The names ``n`` of every ``self.n...`` path under expression *x*."""
+    if isinstance(x, E.ExprAttribute) and isinstance(x.value, E.TypeExprRefSelf):
+        out.add(x.attr)
+    if isinstance(x, (list, tuple)):
+        for y in x:
+            _self_roots(y, out)
+    elif dc.is_dataclass(x) and not isinstance(x, type):
+        for f in dc.fields(x):
+            if f.name not in ("loc", "provenance", "doc", "doc_trailing", "ref"):
+                _self_roots(getattr(x, f.name), out)
+    return out
+
+
+def _body_constraint_roots(body) -> set:
+    """The outer names the constraints of loop body *body* read: its
+    activity constraints and the ``with`` blocks of its traversals."""
+    out: set = set()
+    for s in _activity_stmts(body):
+        if isinstance(s, ActivityConstraint):
+            _self_roots(s.constraints, out)
+        _self_roots(getattr(s, "inline_constraints", None) or [], out)
+    return out
+
+
+def _expand_bounded_branches(stmts, lay_rec) -> None:
+    """A ``replicate`` with a non-constant count directly inside a
+    ``parallel`` or ``schedule`` (left there by lower.py
+    `_expand_select_replicates`): its copies are that statement's own
+    branches (L3). With a capacity (*lay_rec*: replicate -> its
+    `ScNodeArray`) they are BOUNDED (design §3.7): ``capacity`` branches, branch k
+    ``if (count > k) { body }`` (unguarded below the count's lower
+    bound), so an inactive copy is an empty branch.
+    That is a member that does nothing, which a join of all branches (or
+    none) ignores. ``join_first``/``join_select``/``join_branch`` would count
+    it as a finished branch, so there the block becomes one alternative per
+    possible count (`_join_alternatives`). Without a capacity, refused
+    (E-cap) until SPAWN (P5.5). In place."""
+    from ...activity import JoinKind
+    while True:
+        sel = next(((br, x) for _, _, x in _stmt_slots(stmts)
+                    if isinstance(x, ActivitySelect)
+                    for br in x.branches
+                    if len(br.body) == 1 and isinstance(br.body[0], ActivityReplicate)), None)
+        if sel is not None:
+            _select_alternatives(sel[1], sel[0], lay_rec)
+            continue
+        found = next(((lst, i, x) for lst, i, x in _stmt_slots(stmts)
+                      if isinstance(x, (ActivityParallel, ActivitySchedule))
+                      and any(isinstance(st, ActivityReplicate) for st in x.stmts)), None)
+        if found is None:
+            return
+        lst, pos, x = found
+        kind = "parallel" if isinstance(x, ActivityParallel) else "schedule"
+        if x.join_spec is not None and x.join_spec.kind in (
+                JoinKind.FIRST, JoinKind.SELECT, JoinKind.BRANCH):
+            lst[pos] = _join_alternatives(x, kind, lay_rec)
+            continue
+        out = []
+        for st in x.stmts:
+            if not isinstance(st, ActivityReplicate):
+                out.append(st)
+                continue
+            loc = _loc(st)
+            _stray_stmt_label(st, kind)
+            rec = lay_rec(st)
+            n = rec.capacity
+            if n is None:
+                raise _cap_refusal(st, "its copies are the branches of the "
+                                   "enclosing %s" % kind)
+            for i in range(n):
+                one = _branch_copy(st, i)
+                if i < rec.floor:
+                    out.append(one)
+                    continue
+                guard = ActivityIfElse(
+                    condition=E.ExprBin(lhs=_deep_copy_stmts([st.count])[0], op=E.BinOp.Gt,
+                                        rhs=E.ExprConstant(value=i)),
+                    if_body=[one], else_body=[], loc=loc)
+                if kind == "parallel":
+                    # P5.7: the count is limited by the locks the copies need
+                    guard.copy_guard = (id(st), st.count, i)
+                if st.label is not None:
+                    # copy `R[i]` of a BOUNDED label array: its scope is a
+                    # replicate iteration, as in a sequence (`_Walker._stmt`),
+                    # so a constraint naming it stays in force and implies
+                    # it exists (D3) rather than lapsing with the branch
+                    guard.bounded_copy = True
+                out.append(guard)
+        x.stmts = out
+
+
+def _select_alternatives(x, br, lay_rec) -> None:
+    """Branch *br* of ``select`` *x* is a lone ``replicate`` with a
+    non-constant count (left by lower.py `_expand_select_replicates`, P5.4):
+    its copies are alternatives of the select (LRM 11.4.4), only the live
+    ones (k < count) eligible. With a capacity they are BOUNDED: branch k
+    has *br*'s weight and guard ``br.guard && count > k`` (no count term
+    below the count's lower bound). Count 0 with no other branch enabled is
+    the select's no-branch error, as for any guards. Without a capacity,
+    refused (E-cap). In place."""
+    import copy
+    st = br.body[0]
+    _stray_stmt_label(st, "select")
+    rec = lay_rec(st)
+    n = rec.capacity
+    if n is None:
+        raise _cap_refusal(st, "its copies are the branches of the "
+                           "enclosing select")
+    out = []
+    for i in range(n):
+        g = None if br.guard is None else copy.deepcopy(br.guard)
+        if i >= rec.floor:
+            live = E.ExprBin(lhs=_deep_copy_stmts([st.count])[0], op=E.BinOp.Gt,
+                             rhs=E.ExprConstant(value=i))
+            g = live if g is None else E.ExprBool(op=E.BoolOp.And, values=[g, live])
+        out.append(dc.replace(br, guard=g, weight=copy.deepcopy(br.weight),
+                              body=[_branch_copy(st, i)]))
+    k = next(j for j, b in enumerate(x.branches) if b is br)
+    x.branches[k:k + 1] = out
+
+
+def _stray_stmt_label(st, kind: str) -> None:
+    """Refuse ``L: replicate (n) {...}`` (a statement label, no ``R[]``)
+    directly inside *kind*: its copies are the enclosing statement's
+    branches, so ``L`` names nothing (as lower.py `_replicate_copies`)."""
+    if st.label is None and getattr(st, "stmt_label", None) is not None:
+        raise UnsupportedConstructError(
+            "a label on a replicate (%s:) directly inside %s needs an "
+            "iteration label (%s: replicate (N) R[]: ...): its copies become "
+            "the %s's own branches" % (st.stmt_label, kind, st.stmt_label, kind),
+            loc=_loc(st))
+
+
+def _branch_copy(st, i: int):
+    """Copy *i* of replicate *st* as one statement, a branch of the
+    enclosing parallel/schedule. With an iteration label it is the named
+    sub-activity ``R[i]`` (``L.R[i]``), as lower.py `_replicate_copies` names
+    a constant count's copies, so ``R[i].h`` reaches it (P5.3); the site's
+    BOUNDED record (from the caller's ``lay_rec``) stays in the layout for
+    ``R.size()``, ``foreach`` and the D3 existence constraint."""
+    body = (subst_names(list(st.body), {st.index_var: i})
+            if st.index_var else _deep_copy_stmts(st.body))
+    if st.label is not None:
+        name = "%s[%d]" % (st.label, i)
+        if getattr(st, "stmt_label", None) is not None:
+            name = "%s.%s" % (st.stmt_label, name)
+        return ActivitySequenceBlock(stmts=list(body), label=name, loc=_loc(st))
+    return (body[0] if len(body) == 1 else
+            ActivitySequenceBlock(stmts=body, loc=_loc(st)))
+
+
+def _stmt_slots(stmts):
+    """Every activity statement under *stmts*, depth first, as
+    ``(list, index, stmt)``: the list that holds it, so it can be replaced."""
+    for i, s in enumerate(stmts or []):
+        yield stmts, i, s
+        for attr in ("stmts", "body", "if_body", "else_body"):
+            sub = getattr(s, attr, None)
+            if isinstance(sub, list):
+                yield from _stmt_slots(sub)
+        for br in getattr(s, "branches", None) or []:
+            yield from _stmt_slots(getattr(br, "body", None))
+        for case in getattr(s, "cases", None) or []:
+            yield from _stmt_slots(getattr(case, "body", None))
+
+
+def _join_alternatives(x, kind: str, lay_rec):
+    """``parallel``/``schedule`` *x* with a ``join_first``/``join_select``/
+    ``join_branch`` and a BOUNDED replicate among its branches (P5.2): an
+    inactive copy must not be a branch at all, or it would finish first and
+    count. So *x* becomes ``if (count == floor) {x with floor copies} else if
+    ... else {x with capacity copies}``: each alternative a copy of *x* whose
+    replicate is that many plain branches, so the join (count, branch
+    indices) sees only the live copies. Further replicates in *x* stay in
+    each alternative for the caller's next round."""
+    import copy
+    loc = _loc(x)
+    if getattr(x, "label", None) is not None or getattr(x, "stmt_label", None) is not None:
+        raise UnsupportedConstructError(
+            "a labeled %s with a join specification over a replicate with a "
+            "non-constant count is not yet supported" % kind, loc=loc)
+    k = next(i for i, st in enumerate(x.stmts) if isinstance(st, ActivityReplicate))
+    st = x.stmts[k]
+    _stray_stmt_label(st, kind)
+    rec = lay_rec(st)
+    n = rec.capacity
+    if n is None:
+        raise _cap_refusal(st, "its copies are the branches of the "
+                           "enclosing %s" % kind)
+    alts = []
+    for m in range(rec.floor, n + 1):
+        copies = [_branch_copy(st, i) for i in range(m)]
+        alt = copy.copy(x)
+        alt.stmts = (_deep_copy_stmts(x.stmts[:k]) + copies
+                     + _deep_copy_stmts(x.stmts[k + 1:]))
+        alt.join_spec = copy.deepcopy(x.join_spec)
+        alts.append((m, alt))
+    out = alts[-1][1]
+    for m, alt in reversed(alts[:-1]):
+        out = ActivityIfElse(
+            condition=E.ExprBin(lhs=_deep_copy_stmts([st.count])[0], op=E.BinOp.Eq,
+                                rhs=E.ExprConstant(value=m)),
+            if_body=[alt], else_body=[out], loc=loc)
+    return out
+
+
+def _unroll_coupled_loops(stmts, lay_cap=None) -> None:
+    """Risk K1 (replicate design §3.3 rule 2): a loop body is one reused node
+    per traversal, so a constraint in the body over a node the activity
+    traverses *later* would see the last iteration only. Rewrite, in place,
+    such an unlabeled ``replicate`` with a constant count into one block per
+    copy (UNROLL), as a labeled one is; refuse such a ``repeat`` (D7) and
+    such a ``replicate`` with a non-constant count and no capacity. With a
+    capacity (*lay_cap*: replicate -> its capacity or None) the copies are
+    BOUNDED: copy k sits in ``if (count > k)``."""
+    while _unroll_one_coupled(stmts, lay_cap):
+        pass
+
+
+def _unroll_one_coupled(stmts, lay_cap=None) -> bool:
+    """One rewrite of `_unroll_coupled_loops`; True if it changed *stmts*
+    (the copies are new statements, so the caller starts again)."""
+    order = list(_activity_stmts(stmts))
+    pos = {id(s): k for k, s in enumerate(order)}
+
+    def later(end: int) -> set:
+        return {n for s in order[end:]
+                for n in (getattr(s, "label", None), getattr(s, "handle", None))
+                if n is not None}
+
+    def coupled(s) -> set:
+        inner = list(_activity_stmts(s.body))
+        end = pos[id(s)] + len(inner) + 1
+        own = {n for t in inner
+               for n in (getattr(t, "label", None), getattr(t, "handle", None)) if n}
+        return (_body_constraint_roots(s.body) - own) & later(end)
+
+    def visit(xs) -> bool:
+        for k, s in enumerate(xs):
+            rec = node_array(s) if isinstance(s, ActivityReplicate) \
+                and s.label is None else None
+            loop = isinstance(s, ActivityRepeat) or (rec is not None
+                                                     and rec.realization == LOOP)
+            names = coupled(s) if loop and id(s) in pos else set()
+            if names:
+                what = "replicate" if rec is not None else "repeat"
+                which = ", ".join(sorted(names))
+                const = rec is not None and rec.count_kind == CONST
+                if what == "repeat":
+                    raise UnsupportedConstructError(
+                        "a constraint in this repeat body reads %s, traversed after "
+                        "the loop: each iteration would need its own node, but repeat "
+                        "iterations reuse one; use replicate with a constant count, "
+                        "or move the constraint" % which, loc=_loc(s))
+                n = rec.const if const else (lay_cap(s) if lay_cap else None)
+                if n is None:
+                    raise _cap_refusal(
+                        s, "a constraint in its body reads %s, traversed after the "
+                        "replicate, so every copy must be solved with it" % which)
+                its = [ActivitySequenceBlock(
+                    stmts=subst_names(list(s.body), {s.index_var: i}) if s.index_var
+                    else _deep_copy_stmts(s.body),
+                    loc=getattr(s, "loc", None)) for i in range(n)]
+                if not const:
+                    # BOUNDED (§3.7): copy i runs, and binds the later node,
+                    # only when i < count.
+                    its = [ActivityIfElse(
+                        condition=E.ExprBin(lhs=s.count, op=E.BinOp.Gt,
+                                            rhs=E.ExprConstant(value=i)),
+                        if_body=[b], else_body=[], loc=getattr(s, "loc", None))
+                        for i, b in enumerate(its)]
+                xs[k] = ActivitySequenceBlock(stmts=its, loc=getattr(s, "loc", None),
+                                              label=getattr(s, "stmt_label", None))
+                return True
+            subs = [getattr(s, a, None) for a in ("stmts", "body", "if_body", "else_body")]
+            subs += [getattr(b, "body", None) for b in getattr(s, "branches", None) or []]
+            subs += [getattr(c, "body", None) for c in getattr(s, "cases", None) or []]
+            if any(visit(sub) for sub in subs if isinstance(sub, list)):
+                return True
+        return False
+
+    return visit(stmts)
+
+
+def _deep_copy_stmts(stmts):
+    import copy
+    return copy.deepcopy(list(stmts))
 
 
 def _index_name(x) -> Optional[str]:
@@ -525,6 +1103,61 @@ def _index_names(x) -> set:
         return _index_names(x.lhs) | _index_names(x.rhs)
     name = _index_name(x)
     return {name} if name else set()
+
+
+def _check_replicate_elements(r, sizes: Dict[str, int]) -> None:
+    """Refuse, for a ``replicate`` with a constant count, a copy whose
+    ``c[e(i)]`` names an element past the end of the handle array, and two
+    copies that traverse the same element (LRM 11.5.1.1 g, 11.3.1.1 c)."""
+    if not (isinstance(r.count, E.ExprConstant) and isinstance(r.count.value, int)):
+        return
+    line = getattr(_loc(r), "line", None)
+    where = " at line %d" % line if line else ""
+    seen: Dict[Tuple[str, int], int] = {}
+    for i in range(r.count.value):
+        body = subst_names(list(r.body), {r.index_var: i}) if r.index_var else r.body
+        for t in _copy_traversals(body):
+            if not (isinstance(t, ActivityTraversal) and t.handle in sizes
+                    and t.index is not None):
+                continue
+            k = _fold_index(t.index)
+            if not (isinstance(k, E.ExprConstant) and isinstance(k.value, int)):
+                continue
+            k = k.value
+            if k >= sizes[t.handle]:
+                raise UnsupportedConstructError(
+                    "%s[%d] does not exist: the handle array %r has %d elements, and "
+                    "copy %d of the replicate%s traverses it"
+                    % (t.handle, k, t.handle, sizes[t.handle], i, where), loc=_loc(t))
+            j = seen.setdefault((t.handle, k), i)
+            if j != i:
+                raise UnsupportedConstructError(
+                    "handle '%s[%d]' traversed by copies %d and %d of the replicate%s "
+                    "(LRM 11.5.1.1 g, 11.3.1.1 c)" % (t.handle, k, j, i, where),
+                    loc=_loc(t))
+
+
+def _copy_traversals(stmts):
+    """The traversals under *stmts* that one copy may run: of a ``match`` on
+    a constant (``c[i]`` already picked, with ``i`` fixed), only the case it
+    selects."""
+    for s in stmts or []:
+        subj = _fold_index(s.subject) if isinstance(s, ActivityMatch) else None
+        if isinstance(subj, E.ExprConstant):
+            for case in s.cases or []:
+                p = getattr(case, "pattern", None)
+                if isinstance(p, E.ExprConstant) and p.value == subj.value:
+                    yield from _copy_traversals(case.body)
+            continue
+        yield s
+        for attr in ("stmts", "body", "if_body", "else_body"):
+            sub = getattr(s, attr, None)
+            if isinstance(sub, list):
+                yield from _copy_traversals(sub)
+        for br in getattr(s, "branches", None) or []:
+            yield from _copy_traversals(getattr(br, "body", None))
+        for case in getattr(s, "cases", None) or []:
+            yield from _copy_traversals(getattr(case, "body", None))
 
 
 def _index_bound(body, var: str, sizes: Dict[str, int]) -> Tuple[int, Optional[str]]:
@@ -885,14 +1518,8 @@ class _Walker:
         if isinstance(s, ActivityBind):
             lay.binds.append(_Bind(s, scope, self._names(chain), dict(consts)))
             return
-        if isinstance(s, ActivityReplicate) and s.label is not None:
-            count = s.count
-            if not (isinstance(count, E.ExprConstant) and isinstance(count.value, int)):
-                raise UnsupportedConstructError(
-                    "replicate with an iteration label (%s[]) needs a constant "
-                    "count: each iteration's actions are nodes of the action "
-                    "tree" % s.label, loc=_loc(s))
-            for i in range(count.value):
+        if isinstance(s, ActivityReplicate) and lay.node_array(s).copies is not None:
+            for i in range(lay.node_array(s).copies):
                 it = tuple(iters) + (i,)
                 sub = self._scope(ScopeKind.REPLICATE_ITER, scope, s, it)
                 ic = dict(consts, **({s.index_var: i} if s.index_var else {}))
@@ -951,10 +1578,23 @@ class _Walker:
                     ActivityConstraint(constraints=[either]), scope,
                     self._names(chain), dict(consts)))
             return
+        cg = getattr(s, "copy_guard", None) if isinstance(s, ActivityIfElse) else None
+        if cg is not None and self.lay.scopes[scope][0] != ScopeKind.PARALLEL:
+            cg = None
+        if isinstance(s, ActivityIfElse) and getattr(s, "bounded_copy", False):
+            # a guarded copy `R[k]` under parallel (`_expand_bounded_branches`)
+            then = self._scope(ScopeKind.REPLICATE_ITER, scope, s, ("then",) + tuple(iters))
+            self.walk(s.if_body, prefix, chain, then, iters, consts)
+            other = self._scope(ScopeKind.IF_ELSE, scope, s, ("else",) + tuple(iters))
+            if cg is not None:
+                self.lay.copy_guards.append((scope, then, other) + tuple(cg))
+            return
         if isinstance(s, ActivityIfElse):
             then = self._scope(ScopeKind.IF_THEN, scope, s, ("then",) + tuple(iters))
             self.walk(s.if_body, prefix, chain, then, iters, consts)
             other = self._scope(ScopeKind.IF_ELSE, scope, s, ("else",) + tuple(iters))
+            if cg is not None:
+                self.lay.copy_guards.append((scope, then, other) + tuple(cg))
             self.walk(s.else_body, prefix, chain, other, iters, consts)
             if not iters and not _calls(s.condition):
                 # 3d2: a branch no chain can feed is not taken when the
@@ -1425,7 +2065,32 @@ class TreeBuilder:
             if any(lay.own[s - base].name.count(".") == 0 for _, s, _ in found):
                 return None                     # a child action, not a struct
             return [(name, s) for name, s, _ in found]
+        def copies(root, path):
+            # The copies of label array *path* (``R`` -> ``R[0].p``, ...,
+            # in the label-path names), for ``R.size()`` (replicate P3.3).
+            n, nm = where(root)
+            if n is None or not nm:
+                return 0
+            base, k = ".".join(path), 0
+            while any(x == "%s[%d]" % (base, k) or x.startswith("%s[%d]." % (base, k))
+                      for x in nm):
+                k += 1
+            return k
+        def live(root, path):
+            # The count of a BOUNDED label array *path*, resolved to slots:
+            # only copies k < count exist (replicate P4.2); None otherwise.
+            n, _ = where(root)
+            if n is None:
+                return None
+            lay = self._lay[n]
+            for rec in lay.node_arrays.values():
+                if (rec.realization == BOUNDED
+                        and getattr(rec.site, "label", None) == ".".join(path)):
+                    return resolve_refs(rec.count, self._resolver(n, dict(lay.fields)))
+            return None
         resolve.leaves = leaves
+        resolve.copies = copies
+        resolve.live = live
         resolve.tie = lambda a, b: self._same_obj.append((a, b))
         return resolve
 
@@ -2757,6 +3422,123 @@ class TreeBuilder:
 
     # -- constraints and cones ----------------------------------------------
 
+    def _existence(self, out) -> None:
+        """Replicate D3: a hard constraint of a node's type that reads copy
+        k of a BOUNDED label array ``R`` (``R[k].p.v == 4``) implies the copy
+        exists, so the cone also gets ``count > k``."""
+        def under(nid):
+            yield nid
+            for c in self.tree.nodes[nid].children:
+                yield from under(c)
+        for node in self.tree.nodes:
+            lay = self._lay[node.id]
+            recs = [r for r in lay.node_arrays.values() if r.realization == BOUNDED]
+            if not recs:
+                continue
+            resolve = self._resolver(node.id, dict(lay.fields))
+            mine = [sc for sc in out if sc.owner == node.id
+                    and sc.kind == ScopeConstraintKind.TYPE
+                    and not isinstance(sc.constraint, ConstraintSoft)]
+            for rec in recs:
+                cnt = resolve_refs(rec.count, resolve)
+                for k in range(rec.copies):
+                    tag = "%s[%d]" % (rec.site.label, k)
+                    # the copy's nodes: keyed `R[k].h` (sequential), or
+                    # named so in the scope (a branch `R[k]` of a parallel,
+                    # P5.3, keeps its plain keys)
+                    named = {v for nm, v in lay.fields.items()
+                             if isinstance(nm, str) and isinstance(v, str)
+                             and tag in nm.split(".")}
+                    copy = {n for (p, key), cid in self._child.items() if p == node.id
+                            and (tag in key.split(".") or key in named)
+                            for n in under(cid)}
+                    # a reference already guarded by `count > k` (an
+                    # unrolled foreach or variable index, P4.2) implies nothing
+                    tied = {n for sc in mine if copy.intersection(sc.nodes)
+                            and not _has_guard(sc.constraint, cnt, k)
+                            for n in sc.nodes}
+                    if not tied:
+                        continue
+                    for c in expr_to_constraints(E.ExprBin(
+                            lhs=rec.count, op=E.BinOp.Gt, rhs=E.ExprConstant(value=k)),
+                            resolve):
+                        # in the referencing constraint's cone, so the
+                        # count is solved with it
+                        nodes = sorted(tied | {self._owner_of(x) for x in self._slots(c)}
+                                       - {None})
+                        out.append(ScScopeConstraint(
+                            constraint=c, nodes=nodes, kind=ScopeConstraintKind.TYPE,
+                            owner=node.id, cause="exists"))
+
+    def _lock_limits(self, out) -> None:
+        """P5.7: the copies of a bounded replicate that are branches of a
+        ``parallel`` lock at once (LRM 11.3.4 a), so its count is no more
+        than the copies a pool's instances allow beside the other branches:
+        ``count <= k0 + (size - fixed) // per`` (k0 the first guarded copy,
+        *per* one copy's locks, *fixed* the other branches'). A lower bound
+        of the locks (a traversal's own claims, on scopes that surely run),
+        so where it is too lax the run time still reports the conflict."""
+        tree = self.tree
+        K = ScopeKind
+        sure = (K.SEQUENCE, K.ATOMIC, K.LOOP_BODY_CERTAIN, K.REPLICATE_ITER)
+        for node in tree.nodes:
+            lay = self._lay[node.id]
+            if not lay.copy_guards:
+                continue
+            base = self._scope_base[node.id]
+            groups: Dict[Tuple[int, int], list] = {}
+            for par, then, other, rid, cnt, k in lay.copy_guards:
+                groups.setdefault((base + par, rid), []).append(
+                    (base + then, base + other, cnt, k))
+            for (par, rid), guards in groups.items():
+                # branch scope of each site under *par*, if it surely runs
+                # whenever its branch does
+                demand: Dict[Any, Dict[int, int]] = {}
+                for site in tree.sites:
+                    if site.owner != node.id:
+                        continue
+                    sc, ok = site.scope, True
+                    branch = ("site", site.id) if sc == par else None
+                    while branch is None and sc is not None:
+                        parent = tree.scopes[sc].parent
+                        if parent == par:
+                            branch = sc
+                            break
+                        if tree.scopes[sc].kind not in sure:
+                            ok = False
+                        sc = parent
+                    if branch is None or not ok:
+                        continue
+                    d = demand.setdefault(branch, {})
+                    for c in tree.nodes[site.target].claims:
+                        pids = {pid for _, pid in c.pools}
+                        if c.lock and len(pids) == 1:
+                            pid = next(iter(pids))
+                            d[pid] = d.get(pid, 0) + 1
+                copies = {t for t, _, _, _ in guards} | {o for _, o, _, _ in guards}
+                k0 = min(k for _, _, _, k in guards)
+                cap = max(k for _, _, _, k in guards) + 1
+                limit = None
+                for pid, pool in enumerate(tree.pools):
+                    per = min(demand.get(t, {}).get(pid, 0) for t, _, _, _ in guards)
+                    if not per or not pool.size:
+                        continue
+                    fixed = sum(d.get(pid, 0) for b, d in demand.items()
+                                if b not in copies)
+                    lim = k0 + max(pool.size - fixed, 0) // per
+                    limit = lim if limit is None else min(limit, lim)
+                if limit is None or limit >= cap:
+                    continue
+                resolve = self._resolver(node.id, dict(lay.fields))
+                cnt = guards[0][2]
+                for c in expr_to_constraints(E.ExprBin(
+                        lhs=cnt, op=E.BinOp.Lt, rhs=E.ExprConstant(value=limit + 1)),
+                        resolve):
+                    nodes = sorted({self._owner_of(x) for x in self._slots(c)} - {None})
+                    out.append(ScScopeConstraint(
+                        constraint=c, nodes=nodes or [node.id],
+                        kind=ScopeConstraintKind.TYPE, owner=node.id, cause="locks"))
+
     def _constraints(self) -> List[ScScopeConstraint]:
         tree = self.tree
         out: List[ScScopeConstraint] = []
@@ -2882,6 +3664,8 @@ class TreeBuilder:
                 softs.extend(((1, -depth, 2, 0, seq), c) for c in cs
                              if isinstance(c, ConstraintSoft))
                 add(cs, ScopeConstraintKind.WITH, site.owner, site=site.id)
+        self._existence(out)
+        self._lock_limits(out)
         for rank, (_, c) in enumerate(sorted(softs, key=lambda kc: kc[0])):
             c.rank = rank
         for nid, tie, cause in self._comp_ties:

@@ -69,7 +69,8 @@ def _slots_read(c) -> set:
 
 def collect_solve_problem(coro: ScCoroutine, dt: DataTypeClass,
                           types: Optional[Dict[str, object]] = None,
-                          handles: Optional[set] = None
+                          handles: Optional[set] = None,
+                          sizes: Optional[Dict[str, object]] = None
                           ) -> Optional[ScSolveProblem]:
     """Build a :class:`ScSolveProblem` for *coro* from action *dt*.
 
@@ -84,7 +85,8 @@ def collect_solve_problem(coro: ScCoroutine, dt: DataTypeClass,
     *handles* names the action's sub-action handle fields. A constraint
     that reads through one (``a.val < b.val``) ties nodes of the action
     tree: it belongs to the tree's cone (``action_tree``), which solves it
-    with lookahead, so it is left out here.
+    with lookahead, so it is left out here. *sizes* maps a BOUNDED label
+    array to its count expression: ``R.size()`` reads the count (P4.2).
     """
     leaves = object_layout(action_fields(dt, types), types)
     rand_leaves = [(i, leaf) for i, leaf in enumerate(leaves) if leaf.rand]
@@ -92,6 +94,10 @@ def collect_solve_problem(coro: ScCoroutine, dt: DataTypeClass,
     # dotted leaf path -> object slot, for reference resolution.
     slots = {leaf.name: i for i, leaf in enumerate(leaves)}
     resolve = slot_resolver(slots)
+    if sizes:
+        resolve.live = lambda root, path: (
+            resolve_refs(sizes[".".join(path)], resolve)
+            if root == "self" and ".".join(path) in sizes else None)
     # A flow input's object: its producer's softs outrank the consumer's
     # (CS.45), in this problem and in one composed with the producer's.
     in_slots = {i for f in action_fields(dt, types)
@@ -124,6 +130,10 @@ def collect_solve_problem(coro: ScCoroutine, dt: DataTypeClass,
             # One through a sub-action handle, or reading a component
             # attribute, belongs to the action tree's cone, and a node whose
             # type reads `comp.f` is always solved in one.
+            if handles and isinstance(st, S.StmtForeach) and reads_handle(st.iter, handles):
+                # `foreach (R[i])` over a replicate label array (or a
+                # handle array): unrolled over the copies in the tree's cone.
+                continue
             for c in stmt_to_constraints(st, resolve, fn, prefix, soft=True):
                 if handles and reads_handle(c, handles):
                     continue
@@ -466,7 +476,7 @@ def _stmt_to_constraints(stmt, resolve, fn, prefix=(), soft=False) -> List[C.Con
         return [C.ConstraintUnique(items=items)]
 
     if soft and isinstance(stmt, S.StmtSoft):
-        return [C.ConstraintSoft(expr=res(stmt.expr))]
+        return [C.ConstraintSoft(expr=res(var_index_expand(stmt.expr, resolve, prefix)))]
 
     if soft and isinstance(stmt, S.StmtDist):
         return [C.ConstraintDist(
@@ -584,6 +594,17 @@ def foreach_to_constraints(stmt, resolve, fn, prefix=(), soft=False) -> List[C.C
         idx = {n.split(".", 1)[0] for n, _ in (leaves(root, index_path(path)) or [])}
         if idx and all(i.isdigit() for i in idx):
             count = max(int(i) for i in idx) + 1
+    copies = getattr(resolve, "copies", None)
+    live = None
+    if count is None and rp is not None and copies is not None:
+        # `foreach (R[i])` over a replicate label array: one body per copy
+        # (P3.4); `R[k]` in the body names copy k. Over a BOUNDED array
+        # copy k's body holds only while the copy exists (P4.2).
+        root, path = rp
+        n = copies(root, prefix + path if root == "self" else path)
+        if n:
+            count = n
+            live = _live(resolve, root, path, prefix)
     tgt = stmt.target.name if isinstance(stmt.target, E.ExprRefLocal) else None
     ix = stmt.index_var.name if isinstance(stmt.index_var, E.ExprRefLocal) else None
     if count is None and rp is not None:
@@ -612,13 +633,34 @@ def foreach_to_constraints(stmt, resolve, fn, prefix=(), soft=False) -> List[C.C
             binds[tgt] = E.ExprSubscript(value=stmt.iter, slice=E.ExprConstant(value=k))
         if ix is not None:
             binds[ix] = E.ExprConstant(value=k)
-        for s in prune_ifs(bind_locals(stmt.body or [], binds)):
+        body = prune_ifs(bind_locals(stmt.body or [], binds))
+        if live is not None and body:
+            for s in body:
+                if isinstance(s, S.StmtDist):
+                    refuse_soft_dist(s, fn)
+            body = [S.StmtIf(test=_live_guard(live, k), body=body, orelse=[])]
+        for s in body:
             # A soft in the body is one soft per element, the later element
             # ranked higher (LRM 13.1.12); a dist is still refused.
             if isinstance(s, S.StmtDist):
                 refuse_soft_dist(s, fn)
             out.extend(stmt_to_constraints(s, resolve, fn, prefix, soft))
     return out
+
+
+def _live(resolve, root, path, prefix=()):
+    """The resolved count of BOUNDED label array *path* (only copies
+    k < count exist, replicate P4.2), else None."""
+    live = getattr(resolve, "live", None)
+    if live is None:
+        return None
+    return live(root, prefix + path if root == "self" else path)
+
+
+def _live_guard(count, k):
+    """``count > k``: copy k of a BOUNDED label array exists. The
+    action tree's existence rule (D3) recognises this guard."""
+    return E.ExprBin(lhs=count, op=E.BinOp.Gt, rhs=E.ExprConstant(value=k))
 
 
 _FOLD = {
@@ -730,7 +772,8 @@ def expr_to_constraints(e, resolve, prefix=(), soft=False) -> List[C.Constraint]
             loc = getattr(e, "loc", None) or getattr(e.args[0], "loc", None)
             raise UnsupportedConstructError(
                 "'soft' constraint here is not supported yet", loc=loc)
-        return [C.ConstraintSoft(expr=resolve_refs(e.args[0], resolve, prefix))]
+        return [C.ConstraintSoft(expr=resolve_refs(
+            var_index_expand(e.args[0], resolve, prefix), resolve, prefix))]
     # `dist x in [...]` there: ExprCall(dist, [x, item...]), an item a bare
     # range (weight 1) or ExprCall(':=' / ':/', [range, weight]).
     if (isinstance(e, E.ExprCall) and isinstance(e.func, E.ExprRefUnresolved)
@@ -766,9 +809,104 @@ def expr_to_constraints(e, resolve, prefix=(), soft=False) -> List[C.Constraint]
     # `a -> b` is carried as ExprCall(implies, [cond, body]) by ast2ir.
     if _is_implies_call(e):
         return [C.ConstraintImplies(
-            antecedent=resolve_refs(e.args[0], resolve, prefix),
-            body=[C.ConstraintExpr(expr=resolve_refs(e.args[1], resolve, prefix))])]
-    return [C.ConstraintExpr(expr=resolve_refs(e, resolve, prefix))]
+            antecedent=resolve_refs(var_index_expand(e.args[0], resolve, prefix),
+                                    resolve, prefix),
+            body=[C.ConstraintExpr(expr=resolve_refs(
+                var_index_expand(e.args[1], resolve, prefix), resolve, prefix))])]
+    return [C.ConstraintExpr(expr=resolve_refs(var_index_expand(e, resolve, prefix),
+                                               resolve, prefix))]
+
+
+#: The most elements a variable index is expanded over (``R[k].p.v``).
+VAR_INDEX_MAX = 4096
+
+
+def _var_index_site(e, resolve, prefix):
+    """``(sub, n)``: the first ``x[k]`` in boolean expression *e* with a
+    non-constant k, under a member access (``R[k].p.v``), whose reference
+    resolves for constant ``k`` in ``0..n-1``; None when there is none."""
+    def ref_resolves(top):
+        rp = ref_path(top)
+        if rp is None:
+            return False
+        root, path = rp
+        if root == "self":
+            path = prefix + path
+        return (resolve(root, path) is not None
+                or (index_path(path) != path
+                    and resolve(root, index_path(path)) is not None))
+
+    def chain(top):
+        # the nonconstant subscripts along a reference chain below *top*
+        v = top
+        while isinstance(v, (E.ExprAttribute, E.ExprSubscript)):
+            if isinstance(v, E.ExprSubscript) and not isinstance(v.slice, E.ExprConstant) \
+                    and v is not top and ref_path(v.value) is not None:
+                yield v
+            v = v.value
+
+    def walk(x):
+        if isinstance(x, E.ExprAttribute):
+            for sub in chain(x):
+                n = 0
+                while n < VAR_INDEX_MAX and ref_resolves(
+                        _replace_node(x, sub, dc.replace(sub, slice=E.ExprConstant(value=n)))):
+                    n += 1
+                if n:
+                    return sub, n
+        if dc.is_dataclass(x) and not isinstance(x, type):
+            for f in dc.fields(x):
+                val = getattr(x, f.name)
+                for y in (val if isinstance(val, list) else [val]):
+                    if isinstance(y, E.Expr):
+                        r = walk(y)
+                        if r is not None:
+                            return r
+        return None
+    return walk(e)
+
+
+def _replace_node(x, old, new):
+    """*x* with node *old* (by identity) replaced by *new*."""
+    if x is old:
+        return new
+    if not (dc.is_dataclass(x) and not isinstance(x, type)):
+        return x
+    repl = {}
+    for f in dc.fields(x):
+        val = getattr(x, f.name)
+        if isinstance(val, E.Expr):
+            nv = _replace_node(val, old, new)
+            if nv is not val:
+                repl[f.name] = nv
+        elif isinstance(val, list) and any(isinstance(y, E.Expr) for y in val):
+            nl = [_replace_node(y, old, new) if isinstance(y, E.Expr) else y for y in val]
+            if any(a is not b for a, b in zip(nl, val)):
+                repl[f.name] = nl
+    return dc.replace(x, **repl) if repl else x
+
+
+def var_index_expand(e, resolve, prefix=()):
+    """Boolean *e* with each element reference by a variable index
+    (``R[k].p.v``, a label array's copy or a struct array's element)
+    expanded over the elements: ``or_i (k == i && e[R[i]])``. An index past
+    the end makes *e* false: the reference implies the element exists
+    (replicate design D3)."""
+    site = _var_index_site(e, resolve, prefix)
+    if site is None:
+        return e
+    sub, n = site
+    rp = ref_path(sub.value)
+    live = _live(resolve, rp[0], rp[1], prefix) if rp is not None else None
+    alts = []
+    for i in range(n):
+        ei = _replace_node(e, sub, dc.replace(sub, slice=E.ExprConstant(value=i)))
+        # over a BOUNDED label array the index names a live copy (P4.2)
+        alts.append(E.ExprBool(op=E.BoolOp.And, values=[
+            E.ExprBin(lhs=sub.slice, op=E.BinOp.Eq, rhs=E.ExprConstant(value=i))]
+            + ([_live_guard(live, i)] if live is not None else [])
+            + [var_index_expand(ei, resolve, prefix)]))
+    return alts[0] if len(alts) == 1 else E.ExprBool(op=E.BoolOp.Or, values=alts)
 
 
 def _as_stmt(e):
@@ -1091,6 +1229,17 @@ def resolve_refs(e, resolve, prefix=()):
         base = resolve_refs(e.func.value, resolve, prefix)
         if isinstance(base, E.ExprRefField):
             return dc.replace(e, func=E.ExprAttribute(value=base, attr="size"))
+        # `R.size()` of a replicate label array: its number of copies
+        rp = ref_path(e.func.value)
+        copies = getattr(resolve, "copies", None)
+        live = _live(resolve, rp[0], rp[1], prefix) if rp is not None else None
+        if live is not None:
+            return live                         # BOUNDED: the count (P4.2)
+        if rp is not None and copies is not None:
+            root, path = rp
+            n = copies(root, prefix + path if root == "self" else path)
+            if n:
+                return E.ExprConstant(value=n)
         return e
     if isinstance(e, E.ExprSubscript) and not isinstance(e.slice, E.ExprConstant):
         sel = _select(e, resolve, prefix)

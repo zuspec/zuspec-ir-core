@@ -24,17 +24,18 @@ from ...scenario import (
 )
 from ...stmt import Stmt, StmtExpr, StmtAssign, StmtIf, StmtSuper
 from ...expr import (Expr, ExprCall, ExprAttribute, ExprConstant, TypeExprRefSelf, TypeExprRefTraversed,
-                     ExprRefUnresolved, ExprNull)
+                     ExprRefUnresolved, ExprNull, ExprBin, BinOp)
 from ..validate import ScenarioValidator, UnsupportedConstructError
 from .constraints import (LIFECYCLE_FUNCS, collect_solve_problem,
-                          is_pending_constraint, type_constraints)
+                          is_pending_constraint, ref_path, type_constraints)
 from .layout import (action_fields, object_layout, struct_chain, prefix_self, subst_names,
                      chain_renames, rename_members, is_struct, resolve, struct_fields)
-from .action_tree import (Layouts, build_tree, plan_of_schedule, scheduling_constraints,
+from .action_tree import (UNROLL, BOUNDED, Layouts, node_array, build_tree, plan_of_schedule, scheduling_constraints,
                           live_target, traversed_names)
 from .comp_tree import CompLayouts, build_comp_tree
 from .flow_checks import FlowChecks
 from .icl import IclTable
+from .sample_points import SamplePoints
 from .pools import PoolTable
 
 _log = logging.getLogger("zuspec.ir.xf.pss_lower")
@@ -323,8 +324,12 @@ def _expand_select_replicates(x) -> None:
     if isinstance(x, ActivitySelect):
         branches = []
         for b in x.branches:
-            if len(b.body) == 1 and isinstance(b.body[0], ActivityReplicate):
-                # a copy may itself be a lone replicate: expand it too
+            if (len(b.body) == 1 and isinstance(b.body[0], ActivityReplicate)
+                    and isinstance(b.body[0].count, ExprConstant)
+                    and isinstance(b.body[0].count.value, int)):
+                # a copy may itself be a lone replicate: expand it too.
+                # A non-constant count waits for the layout, which knows
+                # its capacity (`action_tree._expand_bounded_branches`, P5.4)
                 tmp = ActivitySelect(branches=[
                     dc.replace(b, body=list(body))
                     for body in _replicate_copies(b.body[0], "select")])
@@ -335,11 +340,17 @@ def _expand_select_replicates(x) -> None:
         x.branches = branches
     elif isinstance(x, (ActivityParallel, ActivitySchedule)):
         kind = "parallel" if isinstance(x, ActivityParallel) else "schedule"
-        # a copy may itself be a lone replicate: expand until none is left
-        while any(isinstance(st, ActivityReplicate) for st in x.stmts):
+        # a copy may itself be a lone replicate: expand until none is left.
+        # A non-constant count waits for the layout, which knows its
+        # capacity (`action_tree._expand_bounded_branches`, P5).
+        def const(st):
+            return (isinstance(st, ActivityReplicate)
+                    and isinstance(st.count, ExprConstant)
+                    and isinstance(st.count.value, int))
+        while any(const(st) for st in x.stmts):
             stmts = []
             for st in x.stmts:
-                if not isinstance(st, ActivityReplicate):
+                if not const(st):
                     stmts.append(st)
                     continue
                 for body in _replicate_copies(st, kind):
@@ -348,6 +359,20 @@ def _expand_select_replicates(x) -> None:
             x.stmts = stmts
     for f in dc.fields(x):
         _expand_select_replicates(getattr(x, f.name))
+
+
+def _check_replicate_counts(icl) -> None:
+    """Refuse a ``replicate`` count that reads an attribute an exec block
+    assigns while the test runs: the count must be known when the scenario
+    is solved (LRM 11.5.1.1 d). A ``repeat`` count may (it is read when the
+    loop starts)."""
+    for sp in SamplePoints(icl).points:
+        if sp.reader == "replicate":
+            raise UnsupportedConstructError(
+                "replicate count reads '%s', which exec %s of '%s' assigns at run "
+                "time; the count must be known when the scenario is solved "
+                "(LRM 11.5.1.1 d)" % (sp.attr, sp.exec_kind,
+                                      sp.writer.rsplit("::", 1)[-1]), loc=sp.loc)
 
 
 def _replicate_copies(r, kind: str) -> list:
@@ -359,13 +384,8 @@ def _replicate_copies(r, kind: str) -> list:
             "iteration label (%s: replicate (N) R[]: ...): its copies become "
             "the %s's own branches" % (r.stmt_label, kind, r.stmt_label, kind),
             loc=loc)
-    count = r.count
-    if not (isinstance(count, ExprConstant) and isinstance(count.value, int)):
-        raise UnsupportedConstructError(
-            "replicate directly inside %s expands into one branch per "
-            "copy, so its count must be a constant" % kind, loc=loc)
     out = []
-    for i in range(count.value):
+    for i in range(node_array(r, branches_of=kind).const):
         # each copy its own statements: the action tree keys sites by them
         body = copy.deepcopy(r.body)
         if r.index_var:
@@ -553,7 +573,11 @@ class PSSToScenarioPass:
                 handles = ({k.split(".")[0].partition("[")[0]
                             for k in self._cur_layout.fields}
                            if self._cur_layout is not None else None)
-                problem = collect_solve_problem(coro, dt, type_map, handles)
+                sizes = ({r.site.label: r.count
+                          for r in self._cur_layout.node_arrays.values()
+                          if r.realization == BOUNDED and getattr(r.site, "label", None)}
+                         if self._cur_layout is not None else None)
+                problem = collect_solve_problem(coro, dt, type_map, handles, sizes)
                 if problem is not None:
                     self._problems[qname] = problem
                     idx = 0
@@ -568,6 +592,9 @@ class PSSToScenarioPass:
                     ScField(name=name, slot=slot, datatype=leaf.datatype, rand=leaf.rand,
                             loc=getattr(leaf.field, "loc", None))
                     for name, slot, leaf in self._layouts.subtree(qname)]
+                # a handle in a named sub-activity, by its path (11.8.3)
+                coro.paths = {k: v for k, v in self._layouts.get(qname).fields.items()
+                              if k != v}
             init = _init_block(dt, type_map)
             if init is not None:
                 coro.body.insert(0, init)
@@ -1005,23 +1032,64 @@ class PSSToScenarioPass:
         """``replicate (N) R[]: S``: each iteration runs its own nodes of the
         action tree (``R[i].…``), at their own bases, so the iterations are
         unrolled -- N is a constant (O4) -- each a block with its index
-        variable fixed."""
+        variable fixed. With a non-constant N that has a capacity (BOUNDED,
+        replicate design §3.7) copy k is guarded by ``N > k``."""
         self._layouts.get(self._cur_qname, loc=s.getLoc())  # O4 refusal
         if self._cur_layout is None:
             self._no_tree(
                 "replicate with an iteration label (%s[])" % s.label, loc=s.getLoc())
         saved = self._iters
         iterations = []
+        rec = self._cur_layout.node_array(s)
         try:
-            for i in range(s.count.value):
+            for i in range(rec.copies):
                 self._iters = saved + (i,)
                 body = self._seq_body(s.body)
                 if s.index_var:
                     body = subst_names(body, {s.index_var: i})
-                iterations.append(ScSeq(body=body, scope=self._scope(s)).copy_loc(s))
+                it = ScSeq(body=body, scope=self._scope(s)).copy_loc(s)
+                if rec.realization == BOUNDED:
+                    it = ScIf(cond=ExprBin(lhs=s.count, op=BinOp.Gt,
+                                           rhs=ExprConstant(value=i)),
+                              then_body=[it]).copy_loc(s)
+                iterations.append(it)
         finally:
             self._iters = saved
         return ScSeq(body=iterations).copy_loc(s)
+
+    def _live_size(self, e):
+        """*e* with ``R.size()`` of a BOUNDED label array replaced by its
+        count: only the first count copies run (replicate P4.2)."""
+        lay = self._cur_layout
+        if lay is None:
+            return e
+        counts = {r.site.label: r.count for r in lay.node_arrays.values()
+                  if r.realization == BOUNDED and getattr(r.site, "label", None)}
+        if not counts:
+            return e
+
+        def walk(x):
+            if (isinstance(x, ExprCall) and not x.args
+                    and isinstance(x.func, ExprAttribute) and x.func.attr == "size"):
+                rp = ref_path(x.func.value)
+                if rp is not None and rp[0] == "self" and ".".join(rp[1]) in counts:
+                    return counts[".".join(rp[1])]
+            if dc.is_dataclass(x) and not isinstance(x, type):
+                ch = {}
+                for f in dc.fields(x):
+                    v = getattr(x, f.name)
+                    if isinstance(v, list):
+                        nv = [walk(y) for y in v]
+                        if any(a is not b for a, b in zip(nv, v)):
+                            ch[f.name] = nv
+                    elif dc.is_dataclass(v) and not isinstance(v, type):
+                        nv = walk(v)
+                        if nv is not v:
+                            ch[f.name] = nv
+                if ch:
+                    return dc.replace(x, **ch)
+            return x
+        return walk(e)
 
     def _traversal_init(self, s, target: str) -> List:
         """``ScInvoke.init`` of traversal *s*: the child's initial values,
@@ -1046,7 +1114,9 @@ class PSSToScenarioPass:
         """Mark the select branches that can never run (M8b5a): the action
         tree gives them no nodes and they are never chosen. A select left
         with none, and no ``select[0..1]``-style ``allow_none``, is refused."""
-        checks = FlowChecks(IclTable(PoolTable(self._comps, root)))
+        icl = IclTable(PoolTable(self._comps, root))
+        checks = FlowChecks(icl)
+        _check_replicate_counts(icl)
         selects = {}
         for s, br, why in checks.dead_branches().values():
             br.infeasible = why
@@ -1208,11 +1278,15 @@ class PSSToScenarioPass:
             # In a sequential scope, `replicate (N) S` is N copies of S in
             # sequence: a counted loop, while nothing names the per-iteration
             # instances. (In parallel/schedule it is refused below.)
-            if s.label is not None:
+            lay = getattr(self, "_cur_layout", None)
+            rec = lay.node_array(s) if lay is not None else None
+            if rec is None and s.label is not None or \
+                    rec is not None and rec.copies is not None:
                 return self._unroll_replicate(s)
             return ScLoop(kind="repeat", count=s.count, index_var=s.index_var,
                           body=self._seq_body(s.body),
-                          scope=self._scope(s)).copy_loc(s)
+                          scope=self._scope(s),
+                          construct="replicate").copy_loc(s)
 
         if isinstance(s, ActivityRepeat):
             return ScLoop(kind="repeat", count=s.count, index_var=s.index_var,
@@ -1226,7 +1300,7 @@ class PSSToScenarioPass:
                           scope=self._scope(s)).copy_loc(s)
 
         if isinstance(s, ActivityIfElse):
-            return ScIf(cond=s.condition,
+            return ScIf(cond=self._live_size(s.condition),
                         then_body=self._lower_stmts(s.if_body),
                         else_body=self._lower_stmts(s.else_body),
                         then_scope=self._scope(s, ("then",)),
@@ -1237,7 +1311,7 @@ class PSSToScenarioPass:
                                  body=self._lower_stmts(c.body),
                                  scope=self._scope(c))
                      for c in s.cases]
-            return ScMatch(subject=s.subject, cases=cases).copy_loc(s)
+            return ScMatch(subject=self._live_size(s.subject), cases=cases).copy_loc(s)
 
         if isinstance(s, ActivityAtomic):
             return ScAtomic(body=self._lower_stmts(s.stmts),
