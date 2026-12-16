@@ -848,5 +848,9 @@ class DataTypeSyncXing(DataType):
     direction:    SyncXingDir        = dc.field(default=SyncXingDir.TO_SYNC)
     element_type: Optional[DataType] = dc.field(default=None)  # T
     depth:        int                = dc.field(default=1)
+    # fw_from_sync_held (fw-hdl docs/design/held-crossing.md): the giver
+    # holds data on the port while the task's ``busy`` is high; the task
+    # reads it in place (no queue, no copy) until ``release()``
+    held:         bool               = dc.field(default=False)
 
 

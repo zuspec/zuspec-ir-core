@@ -162,12 +162,13 @@ class SyncXingRecord(Base):
     ``[child, x]`` for one lifted from a child, as ``SyncXingUse``);
     ``direction``, ``element_type`` and ``depth`` are the crossing's
     (``DataTypeSyncXing``); ``ports`` maps each port role (``valid``,
-    ``ready``, ``data``, ``wait``) to the component's port name."""
+    ``ready``, ``data``, ``wait``, ``busy``) to the component's port name."""
     path: List[PathElem] = dc.field(default_factory=list)
     direction: SyncXingDir = dc.field(default=SyncXingDir.TO_SYNC)
     element_type: Optional[DataType] = dc.field(default=None)
     depth: int = dc.field(default=1)
     ports: Dict[str, str] = dc.field(default_factory=dict)
+    held: bool = False          # DataTypeSyncXing.held (role ``busy``)
 
 
 @dc.dataclass(kw_only=True)
