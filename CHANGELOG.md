@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.0 — replicate
+
+### Added (PSS lowering)
+- **`ScNodeArray`** (`xf/pss_lower/action_tree.py`, LRM 11.5.1): one record per `replicate` site, classified once by coupling into UNROLL (constant count), BOUNDED (rand count with a bound of at most 64, copy k guarded by `count > k`) or LOOP (one reused node). A later node reaching into the copies is checked against every copy. Label-array paths (by index, `size()`, `foreach`), rand counts with label arrays and lookahead (Ex 115), and concurrent copies under `parallel`/`schedule`/`select` and the counting joins; a rand count under `parallel` is bounded by the free instances of the pools its copies lock.
+
 ## 0.5.0 — scenario shapes and flow cones
 
 ### Added (PSS lowering)
