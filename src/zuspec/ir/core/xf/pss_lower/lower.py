@@ -439,7 +439,8 @@ class PSSToScenarioPass:
         # --- imports: assign stable ids; build the lookup + module decls ---
         self._imports = {}
         for fn_id, f in enumerate(getattr(ctx, "import_functions", []) or []):
-            blocking = bool(getattr(f, "is_target", False)) and f.returns is None
+            # Any target import may take host time, one with a result too.
+            blocking = bool(getattr(f, "is_target", False))
             arg_types, string_at, struct_at = [], [], {}
             args = getattr(f, "args", None)
             for i, a in enumerate(getattr(args, "args", []) if args is not None else []):
@@ -851,7 +852,9 @@ class PSSToScenarioPass:
 
     def _as_blocking_import(self, stmt, kind: str):
         """Return a ScImport if *stmt* is a statement-level call to a blocking
-        (target) import of the exec *kind*'s body, else None."""
+        (target) void import of the exec *kind*'s body, else None. A call to
+        one with a result stays in the body, as it does in an expression:
+        the backend lowers it there, and it suspends there."""
         imports = getattr(self, "_imports", {})
         if not isinstance(stmt, StmtExpr):
             return None
@@ -866,7 +869,7 @@ class PSSToScenarioPass:
         else:
             return None
         info = imports.get(name)
-        if info is None or not info["blocking"]:
+        if info is None or not info["blocking"] or info["ret_type"] is not None:
             return None
         return ScImport(fn=name, fn_id=info["fn_id"], blocking=True,
                         args=list(e.args), kind=kind).copy_loc(stmt)

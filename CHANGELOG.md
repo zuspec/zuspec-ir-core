@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Changed (PSS lowering)
+- **An `import target` function with a result is blocking**, as a void one is: `ScImportDecl.blocking` is set for every target import. The host may take time over it and completes it with the value.
+
 ## 0.6.0 — replicate
 
 ### Added (PSS lowering)

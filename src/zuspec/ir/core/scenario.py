@@ -363,9 +363,9 @@ class ScWait(ScStmt):
 class ScImport(ScStmt):
     """Call a PSS ``import`` foreign function (the DUT/testbench API).
 
-    A ``target`` import (void, time-consuming) is **blocking** — a suspend point
-    that the host (SV) services as a task. A ``solve`` import (value-returning)
-    is non-blocking — the host runs it synchronously.
+    A ``target`` import (time-consuming, with or without a result) is
+    **blocking** — a suspend point that the host (SV) services as a task. Any
+    other import is non-blocking — the host runs it synchronously.
 
     Attributes:
         fn:        Import function name.
