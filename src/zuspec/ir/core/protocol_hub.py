@@ -22,6 +22,8 @@ A component holds, in call order:
   configuration objects it publishes and reads, and how they connect;
 - ``cfg_listeners``: the listeners its code registers on sinks.
 
+What a channel between two instances holds is in ``item_channel.py``.
+
 Configuration is connected, not run: the IR says which sinks and
 listeners a change at a source reaches, not what values they see.
 

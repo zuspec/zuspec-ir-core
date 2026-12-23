@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from .protocol_hub import (ProtocolRef, ProtocolConverter, BundleProtocol, ApiEndpoint,
                                ApiConnection, CfgPublisher, CfgConsumer, CfgConnection,
                                CfgListener)
+    from .item_channel import ItemChannel
     from .proc_block import ProcBlock, ApiImpl
     from .stmt import Stmt, Arguments
     from .activity import ActivitySequenceBlock
@@ -217,6 +218,9 @@ class DataTypeComponent(DataTypeClass):
     cfg_consumers:    List['CfgConsumer'] = dc.field(default_factory=list)
     cfg_connections:  List['CfgConnection'] = dc.field(default_factory=list)
     cfg_listeners:    List['CfgListener'] = dc.field(default_factory=list)
+    # Channels between the component's instances and its pins, with what each
+    # one holds (``item_channel.py``).
+    item_channels:    List['ItemChannel'] = dc.field(default_factory=list)
     # Process blocks (``proc_block.py``): the ``step`` and ``comb`` blocks
     # of a class-written component, with their domains and reset branches.
     proc_blocks:      List['ProcBlock'] = dc.field(default_factory=list)

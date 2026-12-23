@@ -86,6 +86,7 @@ from .protocol_hub import (
     BundleProtocol, ApiEndpoint, ApiConnection, CfgPublisher, CfgConsumer, CfgConnection,
     CfgListener,
 )
+from .item_channel import ChannelEnd, ItemChannel
 from .proc_block import ProcKind, ProcBlock, ExprInReset, PortCall, ApiImpl, ProcConst, SyncXingUse, SyncXingRecord
 from .package import Package, PackageImport, PackageConst, PackageType
 from .expr import (
@@ -202,6 +203,7 @@ __all__ = [
     "ProtoDir","ProtocolRef","ProtocolApi","DataTypeProtocolHub","ProtocolConverter",
     "BundleProtocol","ApiEndpoint","ApiConnection","CfgPublisher","CfgConsumer","CfgConnection",
     "CfgListener",
+    "ChannelEnd","ItemChannel",
     "ProcKind","ProcBlock","ExprInReset","PortCall","ApiImpl","ProcConst","SyncXingUse","SyncXingRecord",
     "Package","PackageImport","PackageConst","PackageType",
     "DataTypeExpr","DataTypeEnum","DataTypeString","DataTypeChandle","DataTypeFloat","DataTypeEntityRef",

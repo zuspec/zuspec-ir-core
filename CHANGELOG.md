@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Added
+- **`ItemChannel`** (`item_channel.py`, `DataTypeComponent.item_channels`): a valid/ready channel between two instances, or an instance and the pins (`ChannelEnd`), with the buffer at each end, the slots between them and the capacity.
+
 ### Changed (PSS lowering)
 - **An `import target` function with a result is blocking**, as a void one is: `ScImportDecl.blocking` is set for every target import. The host may take time over it and completes it with the value.
 
