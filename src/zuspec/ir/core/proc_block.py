@@ -56,7 +56,7 @@ task code too, a function as well as a task.
 from __future__ import annotations
 import dataclasses as dc
 import enum
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from .base import Base
 from .data_type import DataType, SyncXingDir
@@ -102,6 +102,9 @@ class ProcBlock(Base):
     # A task block to lower to RTL (``run()`` under a front end's lowering
     # option; see the module).
     lower: bool = dc.field(default=False)
+    # What the source says about the block, by name. ``fw_choice``: its result
+    # may depend on when items arrive (an arbiter), and any of them is right.
+    pragmas: Dict[str, Any] = dc.field(default_factory=dict)
 
 
 @dc.dataclass(kw_only=True)
