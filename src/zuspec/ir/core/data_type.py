@@ -243,6 +243,9 @@ class DataTypeComponent(DataTypeClass):
     # declares both in the module.
     proc_funcs:       List['Function'] = dc.field(default_factory=list)
     proc_consts:      List['ProcConst'] = dc.field(default_factory=list)
+    # The objects outside the component that its process blocks call by name
+    # (``proc_block.SharedObject``): simulation only, not RTL.
+    shared_objects:   List['SharedObject'] = dc.field(default_factory=list)
 
 
 @dc.dataclass(kw_only=True)

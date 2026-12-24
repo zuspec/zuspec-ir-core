@@ -87,7 +87,7 @@ from .protocol_hub import (
     CfgListener,
 )
 from .item_channel import ChannelEnd, ItemChannel
-from .proc_block import ProcKind, ProcBlock, ExprInReset, PortCall, ApiImpl, ProcConst, SyncXingUse, SyncXingRecord
+from .proc_block import ProcKind, ProcBlock, ExprInReset, PortCall, ApiImpl, ProcConst, SharedObject, SyncXingUse, SyncXingRecord
 from .package import Package, PackageImport, PackageConst, PackageType
 from .expr import (
     Expr, BinOp, UnaryOp, BoolOp, CmpOp, AugOp,
@@ -204,7 +204,7 @@ __all__ = [
     "BundleProtocol","ApiEndpoint","ApiConnection","CfgPublisher","CfgConsumer","CfgConnection",
     "CfgListener",
     "ChannelEnd","ItemChannel",
-    "ProcKind","ProcBlock","ExprInReset","PortCall","ApiImpl","ProcConst","SyncXingUse","SyncXingRecord",
+    "ProcKind","ProcBlock","ExprInReset","PortCall","ApiImpl","ProcConst","SharedObject","SyncXingUse","SyncXingRecord",
     "Package","PackageImport","PackageConst","PackageType",
     "DataTypeExpr","DataTypeEnum","DataTypeString","DataTypeChandle","DataTypeFloat","DataTypeEntityRef",
     "DataTypeList","DataTypeArray","DataTypeMap","DataTypeSet",

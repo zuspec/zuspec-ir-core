@@ -145,6 +145,29 @@ class ProcConst(Base):
 
 
 @dc.dataclass(kw_only=True)
+class SharedObject(Base):
+    """An object outside the component that its blocks use by name
+    (``DataTypeComponent.shared_objects``): an SV interface instance above
+    the module, with methods in simulation only. Several components may use
+    the same one: those with the same ``path``.
+
+    A call is ``ExprCall(ExprAttribute(ExprHierarchical([name]), method),
+    args)``, inside ``ExprAwait`` for a task; a read of a variable of the
+    object is the same call with no arguments.
+
+    - ``name``: the receiver in the calls; ``path``: the instance, from the
+      top of the design;
+    - ``api``: the interface's name;
+    - ``methods``: the signatures of what the blocks use (``Function`` with
+      no body; ``is_task``; a variable has no arguments and its type as
+      ``returns``). ``returns`` is None for a task or a void function."""
+    name: str = dc.field()
+    path: str = dc.field()
+    api: str = dc.field()
+    methods: List["Function"] = dc.field(default_factory=list)
+
+
+@dc.dataclass(kw_only=True)
 class SyncXingUse(Base):
     """A call of a task-to-sync crossing's method (``DataTypeSyncXing``)
     by a block: ``path`` names the crossing from the component (``[x]`` for
