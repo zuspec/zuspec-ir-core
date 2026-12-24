@@ -29,10 +29,14 @@ from .data_type import DataType
 class ChannelEnd(Base):
     """One end of a channel: port ``port`` of instance ``inst``, or the pins
     of the component itself (``inst`` is None), where ``pins`` is the name of
-    the pin for each role: ``valid``, ``ready``, ``data``."""
+    the pin for each role: ``valid``, ``ready``, ``data``.
+
+    ``idle``: the instance has the port but does nothing with it: a producer
+    that never puts an item in, or a consumer that never takes one out."""
     inst: Optional[str] = dc.field(default=None)
     port: Optional[str] = dc.field(default=None)
     pins: Dict[str, str] = dc.field(default_factory=dict)
+    idle: bool = dc.field(default=False)
 
     @property
     def is_pins(self) -> bool:
